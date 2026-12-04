@@ -636,6 +636,50 @@ async function historialDe(chatId) {
  * El corazon: procesa un mensaje entrante del cliente y decide si el bot contesta.
  * Lo usan por igual el webhook real y el simulador de pruebas.
  */
+/**
+ * Guarda de cual anuncio salio la conversacion.
+ *
+ * Meta manda el referral una sola vez, en el mensaje que abre el chat. Si no
+ * se guarda ahi, se perdio: no hay endpoint para pedirlo despues. Por eso esto
+ * corre antes de cualquier otra cosa en procesarEntrante, y por eso nunca
+ * lanza: un error guardando el origen no puede dejar a un cliente sin
+ * respuesta. Se registra en el log y la conversacion sigue.
+ *
+ * wa_origenes es append-only y es la fuente de verdad para contar
+ * conversaciones por anuncio. En wa_chats queda solo el primer origen, el de
+ * adquisicion, para que la bandeja lo pueda mostrar sin otra consulta.
+ */
+async function guardarOrigen(companyId, chat, origen) {
+  if (!origen || !origen.tipo) return;
+  try {
+    const { error } = await supabase.from('wa_origenes').insert({
+      company_id: companyId,
+      chat_id:    chat.id,
+      telefono:   chat.telefono,
+      tipo:       origen.tipo,
+      anuncio_id: origen.anuncioId,
+      titular:    origen.titular || null,
+      cuerpo:     origen.cuerpo || null,
+    });
+    /* Supabase no lanza, devuelve el error. Sin esto una tabla que no existe
+       pasaria en silencio y nos enterariamos cuando falte la data. */
+    if (error) throw new Error(error.message);
+    console.log('[wa origen] guardado', origen.tipo, origen.anuncioId || 'sin id');
+
+    if (!chat.origen_tipo) {
+      const { error: e2 } = await supabase.from('wa_chats').update({
+        origen_tipo:    origen.tipo,
+        origen_anuncio: origen.anuncioId,
+        origen_titular: origen.titular || null,
+        origen_en:      new Date().toISOString(),
+      }).eq('id', chat.id);
+      if (e2) throw new Error(e2.message);
+    }
+  } catch (e) {
+    console.error('[wa origen] NO SE PUDO GUARDAR:', e.message);
+  }
+}
+
 async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, origen) {
   const cfg  = await leerConfig(companyId);
   /* Una sola linea que responde las tres preguntas de siempre cuando el bot
@@ -644,6 +688,12 @@ async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, 
   console.log('[wa] config', cfg.nombre_bot, 'activo=' + cfg.activo,
               'modo=' + (modoPrueba() ? 'PRUEBA' : 'real'));
   const chat = await buscarOCrearChat(companyId, telefono, nombreSugerido);
+
+  /* Antes de cualquier decision. Una conversacion que entra fuera de horario,
+     o con el chat tomado por una persona, igual vino de un anuncio y tiene que
+     quedar atribuida: si se guardara despues de razonParaCallar, los leads que
+     llegan de noche no contarian para ningun anuncio. */
+  await guardarOrigen(companyId, chat, origen);
 
   await agregarMensaje(chat, 'cliente', contenido);
   await supabase.from('wa_chats')
@@ -723,6 +773,11 @@ const textoDeAnuncio = s => String(s || '')
   .trim()
   .slice(0, 160);
 
+/* El id que se guarda en la base. Lista blanca, no lista negra: si no tiene
+   la forma de un id de Meta se descarta y la fila queda sin anuncio, que es
+   mejor que guardar lo que mande cualquiera al webhook. */
+const idDeAnuncio = s => (/^[A-Za-z0-9_]{1,64}$/.test(String(s || '')) ? String(s) : null);
+
 /**
  * Meta manda "referral" en el primer mensaje de quien llega por un anuncio de
  * clic a WhatsApp, o desde una publicacion. Es la unica forma de distinguir a
@@ -741,6 +796,11 @@ function origenDe(msg) {
     titular: textoDeAnuncio(r.headline),
     cuerpo:  textoDeAnuncio(r.body),
     anuncio: textoDeAnuncio(r.source_id),
+    /* El id crudo, aparte del texto que va al prompt. Es lo que despues une
+       la conversacion con la fila del anuncio en pauta_meta_diaria. Se valida
+       el juego de caracteres porque viene de un webhook publico: los ids de
+       Meta son digitos (anuncios) o digitos con guion bajo (publicaciones). */
+    anuncioId: idDeAnuncio(r.source_id),
   };
 }
 
@@ -796,6 +856,8 @@ router.post('/webhook', async (req, res) => {
       await push.avisar(companyId, {
         titulo: r.escalado ? `${quien} necesita una persona` : quien,
         cuerpo: (cont.texto || '').slice(0, 140) || 'Te escribió por WhatsApp',
+        /* Directo a esa conversacion en la bandeja, no a la lista. */
+        url: r.chat_id ? `/bandeja?chat=${r.chat_id}` : '/bandeja',
       });
     }
   } catch (e) {
@@ -846,6 +908,9 @@ router.get('/chats', async (req, res) => {
            "tomado": esto se vence solo y hay que atenderlo ya. */
         escalado: Boolean(c.escalado_hasta && new Date(c.escalado_hasta) > new Date()),
         ultimo: (u.texto || '').slice(0, 90), ultimo_de: u.de || '', ts: c.ultimo_ts,
+        /* 'ad' si la conversacion nacio de un anuncio. Quien atiende lo ve en
+           la lista y sabe que esa persona ya vio una pieza concreta. */
+        origen: c.origen_tipo || null,
       };
     }),
   });
@@ -869,6 +934,8 @@ router.get('/chats/:id', async (req, res) => {
       tomado: chat.tomado, silencio_hasta: chat.silencio_hasta,
       escalado_hasta: chat.escalado_hasta,
       escalado: Boolean(chat.escalado_hasta && new Date(chat.escalado_hasta) > new Date()),
+      origen_tipo: chat.origen_tipo || null,
+      origen_titular: chat.origen_titular || null,
     },
     mensajes: mensajes || [],
   });
@@ -1113,6 +1180,6 @@ module.exports.procesarEntrante = procesarEntrante;
 
 /* Expuesto solo para pruebas de la logica pura, sin base de datos. */
 module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, razonParaCallar,
-                         origenDe, textoDeOrigen, pieDeFoto, aFormatoWhatsApp,
+                         origenDe, textoDeOrigen, idDeAnuncio, pieDeFoto, aFormatoWhatsApp,
                          conTildes, tallaDelMensaje,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };

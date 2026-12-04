@@ -1,0 +1,722 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<title>Bandeja · Casa Precis</title>
+<link rel="manifest" href="/bandeja.webmanifest" />
+<meta name="theme-color" content="#13245A" />
+<link rel="icon" href="/icon-192.png" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Bandeja" />
+<link rel="apple-touch-icon" href="/icon-192.png" />
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<!--
+  LA BANDEJA, FUERA DEL CEREBRO.
+
+  Es la misma bandeja de WhatsApp, con los mismos datos y las mismas rutas del
+  servidor, pero sola: sin menu, sin los modulos de contenido, pensada primero
+  para el celular. Quien atiende clientes no necesita nada de lo demas, y en
+  una pantalla de celular todo lo demas estorba.
+
+  Tres diferencias de fondo con la version que vive dentro del Cerebro:
+
+  1. El hilo no se vuelve a pintar entero cada vez que se consulta. Alla, cada
+     diez segundos se reemplazaba todo, incluida la caja de texto: lo que la
+     persona iba escribiendo se borraba y en el celular se cerraba el teclado.
+     Aqui la caja de texto nunca se toca y los mensajes solo se repintan si
+     cambiaron.
+  2. El boton de atras del celular vuelve a la lista en vez de salirse de la
+     aplicacion.
+  3. Un aviso abre directo la conversacion que lo causo.
+-->
+<style>
+  :root{
+    --ink:#13245A; --navy:#1E3A8A; --blue:#4A90E2; --slate:#2D3748; --gray:#5B6573;
+    --line:#E2E8F0; --bg:#F4F7FC; --pale:#EEF3FB; --terra:#B5613B; --rojo:#9B3B2E;
+    --verde:#1B8A4B;
+    --arriba:env(safe-area-inset-top,0px); --abajo:env(safe-area-inset-bottom,0px);
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;overscroll-behavior:none}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+       color:var(--slate);background:var(--bg);font-size:15px;line-height:1.4}
+  button{font-family:inherit;font-size:inherit;cursor:pointer}
+  .oculto{display:none !important}
+
+  /* ---------- entrada ---------- */
+  .login{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--ink)}
+  .login-caja{width:100%;max-width:360px;background:#fff;border-radius:16px;padding:26px 22px}
+  .login-caja h1{font-size:20px;color:var(--ink)}
+  .login-caja p{font-size:13.5px;color:var(--gray);margin:4px 0 18px}
+  .login-caja label{display:block;font-size:12.5px;font-weight:600;color:var(--gray);margin:12px 0 5px}
+  /* 16px en todo lo que se escribe: con menos, el iPhone hace zoom al tocar. */
+  .login-caja input{width:100%;padding:12px;border:1px solid var(--line);border-radius:10px;font-size:16px}
+  .login-caja button{width:100%;margin-top:18px;padding:13px;border:none;border-radius:10px;
+                     background:var(--navy);color:#fff;font-weight:700;font-size:16px}
+  .login-err{color:var(--rojo);font-size:13px;min-height:18px;margin-top:10px}
+
+  /* ---------- armazon ---------- */
+  .app{height:var(--alto,100dvh);display:flex;background:#fff}
+  .col-lista{flex:1;min-width:0;display:flex;flex-direction:column;background:#fff}
+  .col-hilo{flex:1;min-width:0;display:none;flex-direction:column;background:var(--bg)}
+  body.en-chat .col-lista{display:none}
+  body.en-chat .col-hilo{display:flex}
+
+  .barra{background:var(--ink);color:#fff;padding:calc(10px + var(--arriba)) 14px 10px;
+         display:flex;align-items:center;gap:10px;flex-shrink:0}
+  .barra h1{font-size:18px;font-weight:700;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .barra .sub{font-size:12px;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ico{background:rgba(255,255,255,.12);border:none;color:#fff;min-width:40px;height:40px;border-radius:10px;
+       font-size:13px;font-weight:600;padding:0 10px;flex-shrink:0}
+  .ico:disabled{opacity:.55}
+  .ico.atras{font-size:26px;line-height:1;padding:0 0 3px;background:none;min-width:36px}
+
+  /* ---------- lista ---------- */
+  .buscar{padding:10px 12px 6px;flex-shrink:0}
+  .buscar input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:10px;font-size:16px;background:var(--bg)}
+  .chips{display:flex;gap:8px;padding:4px 12px 10px;flex-shrink:0;overflow-x:auto}
+  .chip{border:1px solid var(--line);background:#fff;color:var(--gray);border-radius:20px;padding:7px 13px;
+        font-size:13px;font-weight:600;white-space:nowrap}
+  .chip.on{background:var(--ink);border-color:var(--ink);color:#fff}
+  .chip.alerta.con{border-color:var(--rojo);color:var(--rojo)}
+  .chip.alerta.on{background:var(--rojo);border-color:var(--rojo);color:#fff}
+  .lista{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:var(--abajo)}
+  .item{display:block;width:100%;text-align:left;background:#fff;border:none;border-bottom:1px solid var(--line);
+        padding:13px 14px;min-height:64px}
+  .item:active{background:var(--pale)}
+  .item.activo{background:var(--pale)}
+  .item-1{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+  .item-nombre{font-size:15.5px;font-weight:700;color:var(--slate);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .item.sin-leer .item-nombre{color:var(--ink)}
+  .item-hora{font-size:12px;color:var(--gray);flex-shrink:0}
+  .item.sin-leer .item-hora{color:var(--blue);font-weight:700}
+  .item-2{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:3px}
+  .item-prev{font-size:13.5px;color:var(--gray);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .item.sin-leer .item-prev{color:var(--slate);font-weight:600}
+  .punto{width:10px;height:10px;border-radius:50%;background:var(--blue);flex-shrink:0}
+  .marcas{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+  .marca{font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:10px}
+  .marca.mia{background:#FCEFE7;color:var(--terra)}
+  .marca.ayuda{background:var(--rojo);color:#fff}
+  .marca.pauta{background:var(--pale);color:var(--navy)}
+  .vacio{padding:40px 24px;text-align:center;color:var(--gray);font-size:14px}
+
+  /* ---------- hilo ---------- */
+  .barra .quien{flex:1;min-width:0}
+  .barra .quien .nombre{font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tomar{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;flex-shrink:0;cursor:pointer}
+  .tomar input{appearance:none;-webkit-appearance:none;width:42px;height:25px;border-radius:13px;background:rgba(255,255,255,.28);
+               position:relative;transition:background .15s;cursor:pointer}
+  .tomar input::after{content:"";position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;background:#fff;transition:left .15s}
+  .tomar input:checked{background:#F2A65A}
+  .tomar input:checked::after{left:20px}
+  .aviso{font-size:13px;padding:9px 14px;flex-shrink:0}
+  .aviso.silencio{background:#FCEFE7;color:var(--terra)}
+  .aviso.ayuda{background:var(--rojo);color:#fff}
+  .aviso.pauta{background:var(--pale);color:var(--navy)}
+  .msgs{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 6px;display:flex;flex-direction:column;gap:7px;position:relative}
+  .dia{align-self:center;font-size:11.5px;font-weight:600;color:var(--gray);background:#E4EAF4;border-radius:10px;padding:3px 10px;margin:6px 0 2px}
+  .nota{align-self:center;max-width:88%;font-size:12px;color:var(--gray);background:#fff;border:1px dashed var(--line);
+        border-radius:10px;padding:6px 10px;text-align:center}
+  .fila{display:flex}
+  .fila.sale{justify-content:flex-end}
+  .burbuja{max-width:82%;padding:8px 11px;border-radius:14px;font-size:15px;line-height:1.38}
+  .burbuja.cliente{background:#fff;border:1px solid var(--line);border-bottom-left-radius:4px}
+  .burbuja.bot{background:var(--pale);color:var(--ink);border-bottom-right-radius:4px}
+  .burbuja.humano{background:var(--navy);color:#fff;border-bottom-right-radius:4px}
+  .de{display:block;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;opacity:.75;margin-bottom:2px}
+  .texto{white-space:pre-wrap;word-break:break-word}
+  .hora{font-size:10.5px;opacity:.65;margin-top:3px;text-align:right}
+  .media{max-width:min(260px,70vw);max-height:55vh;border-radius:9px;display:block;margin-bottom:4px;background:rgba(0,0,0,.06);min-height:60px}
+  .media.ok{min-height:0;background:none}
+  audio.media{width:230px;min-height:0;background:none}
+  a.media{min-height:0;background:none;font-size:13.5px;text-decoration:underline;color:inherit}
+  .media-falla{font-size:12px;opacity:.7;font-style:italic;margin-bottom:4px}
+  .nuevos{position:sticky;bottom:6px;align-self:center;background:var(--ink);color:#fff;border:none;border-radius:20px;
+          padding:8px 14px;font-size:13px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+  .redactar{display:flex;gap:8px;align-items:flex-end;padding:8px 10px calc(8px + var(--abajo));background:#fff;
+            border-top:1px solid var(--line);flex-shrink:0}
+  .redactar textarea{flex:1;min-width:0;padding:11px 12px;border:1px solid var(--line);border-radius:20px;font-size:16px;
+                     font-family:inherit;resize:none;max-height:120px;line-height:1.3;background:var(--bg)}
+  .redactar button{width:44px;height:44px;border-radius:50%;border:none;flex-shrink:0;font-size:19px}
+  .clip{background:var(--bg);color:var(--gray)}
+  .mandar{background:var(--navy);color:#fff}
+  .redactar button:disabled{opacity:.45}
+  .hilo-vacio{flex:1;display:none;align-items:center;justify-content:center;color:var(--gray);font-size:14px;padding:24px;text-align:center}
+
+  .toast{position:fixed;left:50%;bottom:calc(84px + var(--abajo));transform:translateX(-50%) translateY(20px);
+         background:var(--slate);color:#fff;padding:11px 16px;border-radius:10px;font-size:13.5px;max-width:88vw;
+         opacity:0;pointer-events:none;transition:all .2s;z-index:50;text-align:center}
+  .toast.ver{opacity:1;transform:translateX(-50%)}
+
+  /* ---------- pantalla grande: lista y hilo al tiempo ---------- */
+  @media(min-width:900px){
+    .col-lista{flex:0 0 360px;border-right:1px solid var(--line)}
+    body.en-chat .col-lista{display:flex}
+    .col-hilo{display:flex}
+    body:not(.en-chat) .col-hilo > :not(.hilo-vacio){display:none}
+    body:not(.en-chat) .hilo-vacio{display:flex}
+    .ico.atras{display:none}
+    .burbuja{max-width:62%}
+  }
+</style>
+</head>
+<body>
+
+<!-- ENTRADA -->
+<div class="login oculto" id="login">
+  <form class="login-caja" id="loginForm" autocomplete="on">
+    <h1>Bandeja de WhatsApp</h1>
+    <p>Casa Precis</p>
+    <label for="email">Correo</label>
+    <input id="email" type="email" inputmode="email" autocomplete="username" autocapitalize="none" required>
+    <label for="password">Contraseña</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button type="submit" id="loginBtn">Entrar</button>
+    <div class="login-err" id="loginErr"></div>
+  </form>
+</div>
+
+<!-- BANDEJA -->
+<div class="app oculto" id="app">
+  <div class="col-lista">
+    <div class="barra">
+      <h1>Conversaciones</h1>
+      <button class="ico oculto" id="avisosBtn">Activar avisos</button>
+      <button class="ico" id="salirBtn" title="Cerrar sesión">Salir</button>
+    </div>
+    <div class="buscar"><input id="buscar" type="search" placeholder="Buscar por nombre o teléfono" autocomplete="off"></div>
+    <div class="chips" id="chips">
+      <button class="chip on" data-filtro="todas">Todas</button>
+      <button class="chip alerta" data-filtro="ayuda">Piden ayuda</button>
+      <button class="chip" data-filtro="sinleer">Sin leer</button>
+      <button class="chip" data-filtro="mias">Las atiendo yo</button>
+    </div>
+    <div class="lista" id="lista"><div class="vacio">Cargando conversaciones...</div></div>
+  </div>
+
+  <div class="col-hilo">
+    <div class="hilo-vacio">Elige una conversación de la lista.</div>
+    <div class="barra">
+      <button class="ico atras" id="atrasBtn" aria-label="Volver a la lista">&#8249;</button>
+      <div class="quien">
+        <div class="nombre" id="hiloNombre"></div>
+        <div class="sub" id="hiloTel"></div>
+      </div>
+      <label class="tomar"><span>Atender yo</span><input type="checkbox" id="tomarChk"></label>
+    </div>
+    <div class="aviso oculto" id="hiloAviso"></div>
+    <div class="msgs" id="msgs"></div>
+    <div class="redactar">
+      <input type="file" id="archivo" class="oculto" accept="image/*,video/*,application/pdf">
+      <button class="clip" id="clipBtn" aria-label="Enviar foto, video o PDF">&#128206;</button>
+      <textarea id="texto" rows="1" placeholder="Escribe un mensaje" enterkeyhint="enter"></textarea>
+      <button class="mandar" id="mandarBtn" aria-label="Enviar">&#10148;</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/* La llave "anon" de Supabase es publica por diseño: es la misma que ya esta
+   en el Cerebro y solo sirve para iniciar sesion. Lo que protege los datos es
+   la sesion de cada persona, que el servidor verifica en cada llamada. */
+const CONFIG = {
+  SUPABASE_URL:  "https://vkzicknsflenbkouzbhd.supabase.co",
+  SUPABASE_ANON: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZremlja25zZmxlbmJrb3V6YmhkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI0MjA4OTYsImV4cCI6MjA5Nzk5Njg5Nn0.FeTduuP8SusEQntKOPQAEPpS2qr-PMGGxcoZqCf48Go",
+  API_BASE: "",
+};
+const sb = supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON);
+const $ = id => document.getElementById(id);
+
+/* ---------- utilidades ---------- */
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/* Los ids de chat son UUID. Se valida antes de meterlo en una URL: el id
+   puede venir de la barra de direcciones (?chat=...). */
+const esId = s => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
+
+let toastT;
+function toast(m){ const el=$('toast'); el.textContent=m; el.classList.add('ver'); clearTimeout(toastT); toastT=setTimeout(()=>el.classList.remove('ver'),3200); }
+
+async function getToken(){ const { data } = await sb.auth.getSession(); return data.session?.access_token || null; }
+
+async function api(path, opts={}){
+  const token = await getToken();
+  /* Sin sesion no se llama al servidor: se vuelve a la entrada. Pasa cuando
+     la sesion se vence con la aplicacion abierta de un dia para otro. */
+  if(!token){ mostrarLogin(); throw new Error('La sesión se cerró. Vuelve a entrar.'); }
+  const res = await fetch(CONFIG.API_BASE + path, {
+    method: opts.method || 'GET',
+    headers: { 'Content-Type':'application/json', Authorization:'Bearer '+token },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if(res.status === 401){ mostrarLogin(); throw new Error('La sesión se cerró. Vuelve a entrar.'); }
+  if(!res.ok){
+    const e = await res.json().catch(()=>({}));
+    throw new Error(typeof e.error==='string' ? e.error : ('Error '+res.status));
+  }
+  return res.json();
+}
+
+const mismoDia = (a,b) => a.getFullYear()===b.getFullYear() && a.getMonth()===b.getMonth() && a.getDate()===b.getDate();
+const hhmm = d => d.toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'});
+function nombreDia(d){
+  const hoy = new Date(), ayer = new Date(Date.now()-86400000);
+  if(mismoDia(d,hoy)) return 'Hoy';
+  if(mismoDia(d,ayer)) return 'Ayer';
+  return d.toLocaleDateString('es-CO',{weekday:'long', day:'numeric', month:'long'});
+}
+/* En la lista: la hora si fue hoy, "Ayer", o la fecha corta. */
+function cuando(ts){
+  const d = new Date(ts); if(isNaN(d)) return '';
+  const hoy = new Date();
+  if(mismoDia(d,hoy)) return hhmm(d);
+  if(mismoDia(d,new Date(Date.now()-86400000))) return 'Ayer';
+  return d.toLocaleDateString('es-CO',{day:'numeric', month:'short'});
+}
+
+/* ---------- estado ---------- */
+let CHATS = [];
+let ACTIVO = null;          // id del chat abierto
+let FILTRO = 'todas';
+let NOMBRES = { bot:'Asistente', humano:'Equipo' };
+let firmaHilo = '';         // para no repintar si nada cambio
+let tLista = null, tHilo = null;
+const MEDIA = new Map();    // media_id -> promesa de URL local, para no bajar dos veces la misma foto
+
+/* ---------- entrada ---------- */
+function mostrarLogin(){
+  pararTodo();
+  $('app').classList.add('oculto');
+  $('login').classList.remove('oculto');
+}
+
+$('loginForm').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  const btn = $('loginBtn'), err = $('loginErr');
+  err.textContent = ''; btn.disabled = true; btn.textContent = 'Entrando...';
+  const { error } = await sb.auth.signInWithPassword({
+    email: $('email').value.trim(), password: $('password').value,
+  });
+  btn.disabled = false; btn.textContent = 'Entrar';
+  if(error){
+    err.textContent = /invalid login/i.test(error.message)
+      ? 'Correo o contraseña incorrectos.' : 'No se pudo entrar: ' + error.message;
+    return;
+  }
+  $('password').value = '';
+  arrancar();
+});
+
+$('salirBtn').addEventListener('click', async ()=>{
+  if(!confirm('¿Cerrar sesión en este dispositivo?')) return;
+  await sb.auth.signOut();
+  location.href = '/bandeja';
+});
+
+async function arrancar(){
+  const { data } = await sb.auth.getSession();
+  if(!data.session){ mostrarLogin(); return; }
+  $('login').classList.add('oculto');
+  $('app').classList.remove('oculto');
+
+  try{
+    const e = await api('/api/whatsapp/estado');
+    NOMBRES = { bot: e.nombre_bot || 'Asistente', humano: e.nombre_humano || 'Equipo' };
+  }catch(err){ /* los nombres por defecto sirven */ }
+
+  await cargarLista();
+  estadoAvisos();
+  programar();
+
+  /* Un aviso del celular llega con ?chat=..., para abrir esa conversacion. */
+  const pedido = new URLSearchParams(location.search).get('chat');
+  if(esId(pedido)) abrirChat(pedido, false);
+}
+
+/* ---------- lista ---------- */
+async function cargarLista(){
+  try{
+    const r = await api('/api/whatsapp/chats');
+    CHATS = r.chats || [];
+    pintarLista();
+  }catch(e){
+    if(!CHATS.length) $('lista').innerHTML = '<div class="vacio">No se pudieron cargar las conversaciones. Revisa la conexión.</div>';
+  }
+}
+
+function pintarLista(){
+  const term = $('buscar').value.toLowerCase().trim();
+  const piden = CHATS.filter(c=>c.escalado && !c.tomado).length;
+  const sinLeer = CHATS.filter(c=>c.no_leido).length;
+
+  const chipAyuda = document.querySelector('[data-filtro="ayuda"]');
+  chipAyuda.textContent = piden ? `Piden ayuda (${piden})` : 'Piden ayuda';
+  chipAyuda.classList.toggle('con', piden > 0);
+  document.querySelector('[data-filtro="sinleer"]').textContent = sinLeer ? `Sin leer (${sinLeer})` : 'Sin leer';
+  /* El numero tambien va en el titulo, para verlo en la pestaña del computador. */
+  document.title = (piden || sinLeer) ? `(${piden || sinLeer}) Bandeja · Casa Precis` : 'Bandeja · Casa Precis';
+
+  let ver = CHATS.filter(c=>{
+    if(FILTRO==='ayuda'   && !(c.escalado && !c.tomado)) return false;
+    if(FILTRO==='sinleer' && !c.no_leido) return false;
+    if(FILTRO==='mias'    && !c.tomado) return false;
+    if(!term) return true;
+    return (c.nombre||'').toLowerCase().includes(term) || (c.telefono||'').includes(term);
+  });
+  /* Quien pidio ayuda va arriba. Lo demas conserva el orden del servidor,
+     que ya viene del mas reciente al mas viejo. */
+  ver = ver.slice().sort((a,b)=> (b.escalado && !b.tomado ? 1 : 0) - (a.escalado && !a.tomado ? 1 : 0));
+
+  const lista = $('lista');
+  let html;
+  if(!ver.length){
+    html = `<div class="vacio">${CHATS.length ? 'No hay conversaciones con ese filtro.' : 'Todavía no hay conversaciones.'}</div>`;
+  }
+  else html = ver.map(c=>{
+    const nombre = c.nombre || ('+' + c.telefono);
+    const quien = c.ultimo_de==='bot' ? NOMBRES.bot+': ' : (c.ultimo_de==='humano' ? 'Tú: ' : '');
+    const marcas = [
+      (c.escalado && !c.tomado) ? '<span class="marca ayuda">Pide ayuda</span>' : '',
+      c.tomado ? '<span class="marca mia">La atiendes tú</span>' : '',
+      c.origen==='ad' ? '<span class="marca pauta">Llegó por un anuncio</span>' : '',
+    ].join('');
+    return `<button class="item${c.no_leido?' sin-leer':''}${String(c.id)===String(ACTIVO)?' activo':''}" data-id="${esc(c.id)}">
+      <div class="item-1"><span class="item-nombre">${esc(nombre)}</span><span class="item-hora">${esc(cuando(c.ts))}</span></div>
+      <div class="item-2"><span class="item-prev">${esc(quien + (c.ultimo||''))}</span>${c.no_leido?'<span class="punto"></span>':''}</div>
+      ${marcas ? `<div class="marcas">${marcas}</div>` : ''}
+    </button>`;
+  }).join('');
+
+  /* La lista se consulta cada 15 segundos, pero solo se repinta si cambio
+     algo. Repintarla siempre haria perder el toque de quien justo esta
+     tocando una conversacion en ese instante. */
+  if(html === htmlLista) return;
+  htmlLista = html;
+  lista.innerHTML = html;
+}
+let htmlLista = '';
+
+$('lista').addEventListener('click', e=>{
+  const it = e.target.closest('.item'); if(it && esId(it.dataset.id)) abrirChat(it.dataset.id, true);
+});
+$('buscar').addEventListener('input', pintarLista);
+$('chips').addEventListener('click', e=>{
+  const ch = e.target.closest('.chip'); if(!ch) return;
+  FILTRO = ch.dataset.filtro;
+  document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('on', x===ch));
+  pintarLista();
+});
+
+/* ---------- hilo ---------- */
+async function abrirChat(id, empujar){
+  ACTIVO = id; firmaHilo = '';
+  document.body.classList.add('en-chat');
+  const c = CHATS.find(x=>String(x.id)===String(id));
+  $('hiloNombre').textContent = c ? (c.nombre || '+'+c.telefono) : '';
+  $('hiloTel').textContent = c && c.nombre ? '+'+c.telefono : '';
+  $('hiloAviso').classList.add('oculto');
+  $('msgs').innerHTML = '<div class="vacio">Cargando...</div>';
+  $('texto').value = ''; ajustarAlto();
+  /* Entrada en el historial: asi el boton de atras del celular vuelve a la
+     lista en vez de cerrar la aplicacion. */
+  if(empujar) history.pushState({chat:id}, '', '/bandeja?chat='+encodeURIComponent(id));
+  pintarLista();
+  await cargarHilo(true);
+  programar();
+}
+
+function volverALista(){
+  ACTIVO = null; firmaHilo = '';
+  document.body.classList.remove('en-chat');
+  pintarLista();
+  programar();
+  cargarLista();
+}
+$('atrasBtn').addEventListener('click', ()=>{
+  /* Si se llego aqui tocando la lista hay una entrada que deshacer. Si se
+     llego por un aviso no la hay, y se limpia la direccion a mano. */
+  if(history.state && history.state.chat) history.back();
+  else { history.replaceState(null, '', '/bandeja'); volverALista(); }
+});
+window.addEventListener('popstate', e=>{
+  const id = e.state && e.state.chat;
+  if(esId(id)) abrirChat(id, false); else volverALista();
+});
+
+async function cargarHilo(primera){
+  if(!ACTIVO) return;
+  const pedido = ACTIVO;
+  let r;
+  try{ r = await api('/api/whatsapp/chats/'+pedido); }
+  catch(e){ if(primera) $('msgs').innerHTML = '<div class="vacio">No se pudo cargar la conversación.</div>'; return; }
+  if(pedido !== ACTIVO) return;   // mientras llegaba la respuesta se abrio otro chat
+
+  const chat = r.chat || {}, msgs = r.mensajes || [];
+  $('hiloNombre').textContent = chat.nombre || ('+'+chat.telefono);
+  $('hiloTel').textContent = chat.nombre ? '+'+chat.telefono : '';
+  $('tomarChk').checked = Boolean(chat.tomado);
+
+  const aviso = $('hiloAviso');
+  if(chat.tomado){
+    aviso.className = 'aviso silencio';
+    aviso.textContent = `${NOMBRES.bot} está en silencio en esta conversación. La atiendes tú.`;
+  }else if(chat.escalado){
+    aviso.className = 'aviso ayuda';
+    aviso.textContent = `${NOMBRES.bot} pidió ayuda y está esperando. Si nadie responde, retoma a las ${hhmm(new Date(chat.escalado_hasta))}`;
+  }else if(chat.origen_tipo==='ad'){
+    aviso.className = 'aviso pauta';
+    aviso.textContent = 'Llegó por un anuncio' + (chat.origen_titular ? `: "${chat.origen_titular}"` : '.');
+  }else{
+    aviso.className = 'aviso oculto';
+  }
+
+  const c = CHATS.find(x=>String(x.id)===String(pedido));
+  if(c && c.no_leido){ c.no_leido = false; pintarLista(); }
+
+  /* Solo se repinta si llego algo. La firma es barata: cuantos mensajes hay y
+     cual es el ultimo. */
+  const firma = msgs.length + ':' + (msgs.length ? msgs[msgs.length-1].id : '');
+  if(firma === firmaHilo) return;
+  const caja = $('msgs');
+  const pegadoAbajo = primera || !firmaHilo || (caja.scrollHeight - caja.scrollTop - caja.clientHeight < 90);
+  firmaHilo = firma;
+  pintarMensajes(msgs);
+  if(pegadoAbajo) alFinal();
+  else mostrarNuevos();   // estaba leyendo arriba: no se le mueve la pantalla
+}
+
+function pintarMensajes(msgs){
+  const caja = $('msgs');
+  if(!msgs.length){ caja.innerHTML = '<div class="vacio">Todavía no hay mensajes.</div>'; return; }
+  const RELLENOS = ['[imagen]','[video]','[documento]','[nota de voz]'];
+  let html = '', diaPrevio = null;
+  for(const m of msgs){
+    const d = new Date(m.ts);
+    if(!diaPrevio || !mismoDia(d, diaPrevio)){ html += `<div class="dia">${esc(nombreDia(d))}</div>`; diaPrevio = d; }
+
+    /* Las notas internas no se le mandaron al cliente. Se muestran distinto
+       para que nadie crea que el asistente le dijo eso a la persona. */
+    if(m.tipo==='nota'){ html += `<div class="nota">${esc((m.texto||'').replace(/^\[|\]$/g,''))}</div>`; continue; }
+
+    const de = m.de==='bot' ? 'bot' : (m.de==='humano' ? 'humano' : 'cliente');
+    const etiqueta = de==='bot' ? `<span class="de">${esc(NOMBRES.bot)}</span>`
+                   : de==='humano' ? `<span class="de">${esc(NOMBRES.humano)}</span>` : '';
+    let media = '';
+    if(m.media_id){
+      const id = esc(m.media_id);
+      media = m.tipo==='image' ? `<img class="media" data-media="${id}" alt="Imagen del chat">`
+            : m.tipo==='video' ? `<video class="media" data-media="${id}" controls playsinline></video>`
+            : m.tipo==='audio' ? `<audio class="media" data-media="${id}" controls></audio>`
+            : `<a class="media" data-media="${id}" href="#" download="${esc(m.filename||'archivo')}">&#128206; ${esc(m.filename||'Descargar archivo')}</a>`;
+    }
+    const pie = RELLENOS.includes((m.texto||'').trim()) ? '' : (m.texto||'');
+    const texto = (media && !pie) ? '' : `<div class="texto">${esc(pie)}</div>`;
+    html += `<div class="fila ${de==='cliente'?'entra':'sale'}"><div class="burbuja ${de}">${etiqueta}${media}${texto}<div class="hora">${esc(hhmm(d))}</div></div></div>`;
+  }
+  caja.innerHTML = html;
+  cargarMedia();
+}
+
+/* Los archivos no se pueden poner como src directo: la ruta pide la sesion en
+   la cabecera y una etiqueta de imagen no la manda. Se bajan una vez y se
+   guardan en memoria, para que repintar el hilo no las vuelva a pedir. */
+function urlDeMedia(id){
+  if(!MEDIA.has(id)){
+    MEDIA.set(id, (async ()=>{
+      const token = await getToken();
+      const r = await fetch(CONFIG.API_BASE+'/api/whatsapp/media/'+encodeURIComponent(id), { headers:{Authorization:'Bearer '+token} });
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      return URL.createObjectURL(await r.blob());
+    })());
+    MEDIA.get(id).catch(()=>MEDIA.delete(id));   // si fallo, que se pueda reintentar despues
+  }
+  return MEDIA.get(id);
+}
+function cargarMedia(){
+  const caja = $('msgs');
+  caja.querySelectorAll('[data-media]').forEach(async el=>{
+    const pegado = caja.scrollHeight - caja.scrollTop - caja.clientHeight < 90;
+    try{
+      const url = await urlDeMedia(el.dataset.media);
+      if(el.tagName==='A') el.href = url; else el.src = url;
+      el.classList.add('ok');
+      /* La foto cambia el alto del hilo cuando termina de cargar. */
+      if(pegado && el.tagName==='IMG') el.addEventListener('load', alFinal, {once:true});
+    }catch(e){
+      const f = document.createElement('div'); f.className='media-falla'; f.textContent='No se pudo cargar el archivo';
+      el.replaceWith(f);
+    }
+  });
+}
+
+function alFinal(){ const c=$('msgs'); c.scrollTop = c.scrollHeight; const b=c.querySelector('.nuevos'); if(b) b.remove(); }
+function mostrarNuevos(){
+  const c = $('msgs'); if(c.querySelector('.nuevos')) return;
+  const b = document.createElement('button'); b.className='nuevos'; b.textContent='Mensajes nuevos ↓';
+  b.addEventListener('click', alFinal); c.appendChild(b);
+}
+
+/* ---------- escribir y enviar ---------- */
+const texto = $('texto');
+function ajustarAlto(){ texto.style.height='auto'; texto.style.height = Math.min(texto.scrollHeight, 120)+'px'; }
+texto.addEventListener('input', ajustarAlto);
+/* En computador, Enter envia y Shift+Enter baja de linea. En celular Enter
+   baja de linea y se envia con el boton, como en WhatsApp. */
+const esTactil = matchMedia('(pointer:coarse)').matches;
+texto.addEventListener('keydown', e=>{
+  if(e.key==='Enter' && !e.shiftKey && !esTactil && !e.isComposing){ e.preventDefault(); enviar(); }
+});
+
+let enviando = false;
+async function enviar(){
+  const t = texto.value.trim();
+  if(!t || !ACTIVO || enviando) return;
+  enviando = true; $('mandarBtn').disabled = true;
+  try{
+    await api('/api/whatsapp/chats/'+ACTIVO+'/enviar', {method:'POST', body:{texto:t}});
+    texto.value = ''; ajustarAlto();
+    await cargarHilo(true);
+  }catch(e){
+    /* El texto NO se borra si fallo: que la persona no tenga que reescribirlo. */
+    toast('No se envió: '+e.message);
+  }
+  enviando = false; $('mandarBtn').disabled = false;
+  if(!esTactil) texto.focus();
+}
+/* mousedown/touchstart no le quitan el foco a la caja: asi el teclado del
+   celular no se cierra y se abre con cada mensaje. */
+$('mandarBtn').addEventListener('pointerdown', e=>e.preventDefault());
+$('mandarBtn').addEventListener('click', enviar);
+
+$('clipBtn').addEventListener('click', ()=> $('archivo').click());
+$('archivo').addEventListener('change', async (ev)=>{
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if(!file || !ACTIVO) return;
+  /* WhatsApp no recibe videos de mas de 16 MB, y mandarlo para que rebote es
+     gastar los datos del celular. */
+  if(file.size > 16 * 1024 * 1024){ toast('El archivo pesa más de 16 MB y WhatsApp no lo recibe.'); return; }
+  const clip = $('clipBtn'); clip.disabled = true; clip.innerHTML = '&#8987;';
+  try{
+    const dataB64 = await new Promise((ok, mal)=>{
+      const fr = new FileReader();
+      fr.onload  = ()=> ok(String(fr.result).split(',')[1] || '');
+      fr.onerror = ()=> mal(new Error('no se pudo leer el archivo'));
+      fr.readAsDataURL(file);
+    });
+    await api('/api/whatsapp/chats/'+ACTIVO+'/enviar-media', {method:'POST', body:{
+      filename: file.name, mime: file.type || 'application/octet-stream',
+      dataB64, caption: texto.value.trim(),
+    }});
+    texto.value = ''; ajustarAlto();
+    await cargarHilo(true);
+  }catch(e){ toast('No se envió el archivo: '+e.message); }
+  clip.disabled = false; clip.innerHTML = '&#128206;';
+});
+
+$('tomarChk').addEventListener('change', async (e)=>{
+  if(!ACTIVO) return;
+  const tomado = e.target.checked;
+  e.target.disabled = true;
+  try{
+    await api('/api/whatsapp/chats/'+ACTIVO+'/tomar', {method:'POST', body:{tomado}});
+    const c = CHATS.find(x=>String(x.id)===String(ACTIVO)); if(c){ c.tomado = tomado; if(tomado) c.escalado = false; }
+    toast(tomado ? `Listo. ${NOMBRES.bot} no va a responder en esta conversación.` : `Listo. ${NOMBRES.bot} vuelve a responder.`);
+  }catch(err){
+    e.target.checked = !tomado;
+    toast('No se pudo cambiar: '+err.message);
+  }
+  e.target.disabled = false;
+  firmaHilo = ''; cargarHilo(false); pintarLista();
+});
+
+/* ---------- consulta periodica ---------- */
+/* Solo con la pantalla a la vista. Con el celular bloqueado o la aplicacion
+   en segundo plano no se consulta nada: para eso estan los avisos. */
+function pararTodo(){ clearInterval(tLista); clearInterval(tHilo); tLista = tHilo = null; }
+function programar(){
+  pararTodo();
+  if(document.hidden || $('app').classList.contains('oculto')) return;
+  tLista = setInterval(cargarLista, 15000);
+  if(ACTIVO) tHilo = setInterval(()=>cargarHilo(false), 7000);
+}
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden){ pararTodo(); return; }
+  cargarLista(); if(ACTIVO) cargarHilo(false);
+  programar();
+});
+
+/* ---------- avisos al celular ---------- */
+const AVISOS_OK = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const esIphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
+const instalada = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+function b64aBytes(b64){
+  const limpio = (b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g,'+').replace(/_/g,'/');
+  return Uint8Array.from([...atob(limpio)].map(c=>c.charCodeAt(0)));
+}
+async function estadoAvisos(){
+  const btn = $('avisosBtn');
+  /* En iPhone los avisos solo existen con la pagina agregada a la pantalla
+     de inicio. Desde Safari el boton no haria nada, asi que explica el paso. */
+  if(!AVISOS_OK){
+    if(esIphone && !instalada){ btn.classList.remove('oculto'); btn.textContent = 'Avisos'; btn.dataset.modo = 'instalar'; }
+    return;
+  }
+  btn.classList.remove('oculto'); btn.dataset.modo = '';
+  if(Notification.permission === 'denied'){ btn.textContent = 'Avisos bloqueados'; btn.dataset.modo = 'bloqueado'; return; }
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = reg && await reg.pushManager.getSubscription();
+  if(sub && Notification.permission === 'granted') btn.classList.add('oculto');   // ya esta, no estorba
+  else btn.textContent = 'Activar avisos';
+}
+$('avisosBtn').addEventListener('click', async ()=>{
+  const btn = $('avisosBtn');
+  if(btn.dataset.modo === 'instalar'){ toast('En iPhone: toca Compartir, luego "Agregar a inicio", y abre la bandeja desde ese ícono.'); return; }
+  if(btn.dataset.modo === 'bloqueado'){ toast('Los avisos están bloqueados. Hay que permitirlos en los ajustes del navegador para este sitio.'); return; }
+  btn.disabled = true;
+  try{
+    const permiso = await Notification.requestPermission();
+    if(permiso !== 'granted'){ toast('No diste permiso para los avisos.'); }
+    else{
+      const reg = await navigator.serviceWorker.ready;
+      const { key } = await api('/api/whatsapp/push/llave');
+      if(!key) throw new Error('el servidor no tiene las llaves configuradas');
+      const sub = await reg.pushManager.getSubscription()
+        || await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey: b64aBytes(key) });
+      await api('/api/whatsapp/push/suscribir', {method:'POST', body:{ sub: sub.toJSON() }});
+      toast('Listo. Este celular te avisa cuando alguien necesite una persona.');
+    }
+  }catch(e){ toast('No se pudieron activar los avisos: '+e.message); }
+  btn.disabled = false;
+  estadoAvisos();
+});
+
+if('serviceWorker' in navigator){
+  window.addEventListener('load', ()=> navigator.serviceWorker.register('/sw.js').catch(()=>{}));
+}
+
+/* ---------- teclado del celular ---------- */
+/* En iPhone el teclado no encoge la pagina: la tapa. Se mide lo que de verdad
+   queda visible y la bandeja se ajusta a eso, para que la caja de texto quede
+   pegada encima del teclado y no debajo. */
+if(window.visualViewport){
+  const medir = ()=>{
+    document.documentElement.style.setProperty('--alto', visualViewport.height + 'px');
+    window.scrollTo(0,0);
+  };
+  visualViewport.addEventListener('resize', medir);
+  visualViewport.addEventListener('scroll', medir);
+  medir();
+}
+texto.addEventListener('focus', ()=> setTimeout(alFinal, 300));
+
+arrancar();
+</script>
+</body>
+</html>

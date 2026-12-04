@@ -26,7 +26,7 @@ self.addEventListener('push', (e) => {
     body: d.body || 'Te escribieron por WhatsApp',
     icon: '/icon-192.png',
     badge: '/icon-192.png',
-    data: { url: d.url || '/?v=wa' },
+    data: { url: d.url || '/bandeja' },
     /* Misma etiqueta: si llegan varios seguidos se apilan en uno solo en vez
        de llenar la pantalla de avisos. */
     tag: 'wa',
@@ -38,7 +38,7 @@ self.addEventListener('push', (e) => {
    en vez de abrir otra, que es lo que mas molesta de estos avisos. */
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
-  const url = (e.notification.data && e.notification.data.url) || '/?v=wa';
+  const url = (e.notification.data && e.notification.data.url) || '/bandeja';
   e.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((lista) => {
       for (const c of lista) {

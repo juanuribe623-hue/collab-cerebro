@@ -55,6 +55,16 @@ const ok = (c, msg) => { if (!c) { console.log('  FALLA  ' + msg); fallos++; } e
   catch (e) { rutaMala = true; }
   ok(!rutaMala, 'un id de empresa con ../ no rompe ni escapa, se sanea');
 
+  console.log('\nSeguridad: a donde lleva el aviso al tocarlo (4 de diciembre de 2026)');
+  const d = push.destinoSeguro;
+  ok(d('/bandeja?chat=00000000-0000-4000-8000-000000000001') === '/bandeja?chat=00000000-0000-4000-8000-000000000001',
+     'el aviso abre la conversacion que lo causo');
+  ok(d('https://malo.com') === '/bandeja', 'una direccion de afuera se cambia por la bandeja');
+  ok(d('//malo.com') === '/bandeja', 'con dos barras tambien es de afuera, y tampoco pasa');
+  ok(d('javascript:alert(1)') === '/bandeja', 'un javascript: no pasa');
+  ok(d(undefined) === '/bandeja' && d(null) === '/bandeja' && d(42) === '/bandeja',
+     'sin direccion, a la bandeja');
+
   console.log(fallos ? `\n${fallos} FALLAS\n` : '\nTodo pasa.\n');
   process.exit(fallos ? 1 : 0);
 })();

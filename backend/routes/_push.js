@@ -83,6 +83,18 @@ async function desuscribir(companyId, endpoint) {
 }
 
 /**
+ * A donde lleva el aviso cuando la persona lo toca.
+ *
+ * Solo rutas de este mismo sitio: el celular abre lo que diga este campo, asi
+ * que nunca debe poder salir una direccion de afuera. Una que empiece con dos
+ * barras tambien es de afuera (el navegador la lee como otro dominio), por eso
+ * se descarta. Ante cualquier duda, a la bandeja.
+ */
+function destinoSeguro(url) {
+  return (typeof url === 'string' && /^\/(?!\/)[A-Za-z0-9/?=&_.-]*$/.test(url)) ? url : '/bandeja';
+}
+
+/**
  * Manda el aviso a todos los celulares registrados de esa empresa.
  *
  * Los que respondan 404 o 410 estan muertos (la persona desinstalo la app o
@@ -99,7 +111,7 @@ async function avisar(companyId, { titulo, cuerpo, url }) {
     const carga = JSON.stringify({
       title: String(titulo || 'Casa Precis').slice(0, 80),
       body:  String(cuerpo || '').slice(0, 160),
-      url:   url || '/?v=wa',
+      url:   destinoSeguro(url),
     });
 
     const vivos = [];
@@ -123,4 +135,4 @@ async function avisar(companyId, { titulo, cuerpo, url }) {
   }
 }
 
-module.exports = { llavePublica, suscribir, desuscribir, avisar };
+module.exports = { llavePublica, suscribir, desuscribir, avisar, destinoSeguro };

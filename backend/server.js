@@ -32,6 +32,11 @@ app.use(cors({
 app.use(express.json({ limit: '30mb' }));
 app.use(express.static('public'));
 
+/* La bandeja de WhatsApp vive sola en /bandeja, fuera del Cerebro: es lo que
+   abre quien atiende clientes desde el celular. Usa las mismas rutas de
+   /api/whatsapp, con la misma sesion. */
+app.get('/bandeja', (_req, res) => res.sendFile(require('path').join(__dirname, 'public', 'bandeja.html')));
+
 // Rutas de contenido (se iran sumando: calendar, insights)
 app.use('/api/brief',       require('./routes/brief'));
 app.use('/api/trends',      require('./routes/trends'));
@@ -46,6 +51,7 @@ app.use('/api/i2v',             require('./routes/i2v'));
 app.use('/api/transcribe',      require('./routes/transcribe'));
 app.use('/api/whatsapp',        require('./routes/whatsapp'));
 app.use('/api/erp',             require('./routes/erp'));
+app.use('/api/pauta',           require('./routes/pauta'));
 app.use('/',            require('./routes/proxy'));   // /claude y /apify
 
 app.get('/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
@@ -55,6 +61,45 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: err.message });
 });
 
+/**
+ * Sincronizacion de la pauta de Meta.
+ *
+ * Cada hora, no una vez al dia: Meta sigue corrigiendo las cifras de un dia
+ * durante las 48 horas siguientes, y asi el tablero nunca muestra un numero
+ * viejo por mucho tiempo. Cada vuelta vuelve a bajar los ultimos diez dias y
+ * hace upsert, asi que correr de mas no duplica nada y los huecos de un
+ * reinicio se tapan solos.
+ *
+ * Si falla, se escribe en el log y el servidor sigue. Un error bajando
+ * numeros no puede tumbar el webhook de WhatsApp, que es lo que atiende
+ * clientes de verdad.
+ */
+function programarPauta() {
+  if (!process.env.META_ADS_TOKEN) {
+    console.log('  · pauta de Meta: apagada (falta META_ADS_TOKEN)');
+    return;
+  }
+  const { sincronizar } = require('./routes/pauta');
+
+  const correr = async () => {
+    try {
+      const r = await sincronizar({});
+      console.log(`[pauta] ${r.desde} a ${r.hasta}: ${r.guardadas} filas guardadas`,
+                  r.hoja?.omitida ? `| hoja: ${r.hoja.omitida}` : `| hoja: ${r.hoja?.filas} filas`);
+    } catch (e) {
+      console.error('[pauta] fallo la sincronizacion:', e.message);
+    }
+  };
+
+  /* A los dos minutos de arrancar, para que un despliegue refresque los datos
+     sin esperar la hora completa. unref para que el timer no sostenga el
+     proceso vivo si hay que apagarlo. */
+  setTimeout(correr, 120000).unref();
+  setInterval(correr, 3600000).unref();
+  console.log('  · pauta de Meta: cada hora');
+}
+
 app.listen(PORT, () => {
   console.log('\n  ✓ Collab Cerebro API corriendo en http://localhost:' + PORT + '\n');
+  programarPauta();
 });

@@ -17,7 +17,7 @@ process.env.SUPABASE_URL         = process.env.SUPABASE_URL         || 'https://
 process.env.SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || 'llave-de-mentira';
 
 const { _test } = require('./routes/whatsapp');
-const { origenDe, textoDeOrigen, armarSystem, pieDeFoto, aFormatoWhatsApp } = _test;
+const { origenDe, textoDeOrigen, idDeAnuncio, armarSystem, pieDeFoto, aFormatoWhatsApp } = _test;
 
 let fallos = 0;
 const ok = (c, msg) => { if (!c) { console.log('  FALLA  ' + msg); fallos++; } else console.log('  ok     ' + msg); };
@@ -107,6 +107,34 @@ ok(!normal.includes('por confirmar'),
 console.log('\nEl guion largo sigue sin pasar');
 ok(aFormatoWhatsApp('Ven a la tienda — te esperamos') === 'Ven a la tienda, te esperamos',
    'el guion largo se cambia por coma antes de salir');
+
+console.log('\nEl id del anuncio que se guarda en la base (3 de diciembre de 2026)');
+
+/* El webhook es publico, asi que el source_id entra como texto de afuera.
+   Lista blanca: si no parece un id de Meta, se guarda nulo. */
+ok(idDeAnuncio('120250481547760615') === '120250481547760615',
+   'un id de anuncio normal pasa igual');
+ok(idDeAnuncio('17841400000000000_1234') === '17841400000000000_1234',
+   'los ids de publicacion con guion bajo tambien pasan');
+ok(idDeAnuncio("123'; DROP TABLE wa_chats;--") === null,
+   'un intento de inyeccion no llega a la base, queda nulo');
+ok(idDeAnuncio('123 456') === null, 'con espacios no pasa');
+ok(idDeAnuncio('../../etc/passwd') === null, 'con barras y puntos no pasa');
+ok(idDeAnuncio('') === null && idDeAnuncio(null) === null && idDeAnuncio(undefined) === null,
+   'vacio, nulo y ausente dan nulo');
+ok(idDeAnuncio('a'.repeat(65)) === null, 'mas largo que un id de Meta no pasa');
+ok(idDeAnuncio('a'.repeat(64)) !== null, 'justo en el limite si pasa');
+
+const conAnuncio = origenDe({ referral: { source_type: 'ad', source_id: '120250481547760615',
+                                          headline: 'El look completo', body: 'Vestido' } });
+ok(conAnuncio.anuncioId === '120250481547760615',
+   'origenDe deja el id crudo aparte, listo para unirlo con la pauta');
+ok(conAnuncio.titular === 'El look completo', 'y el titular sigue saliendo para el prompt');
+
+const idRaro = origenDe({ referral: { source_type: 'ad', source_id: 'no es un id',
+                                      headline: 'X', body: 'Y' } });
+ok(idRaro !== null, 'si el id viene raro la conversacion no se descarta');
+ok(idRaro.anuncioId === null, 'pero el id no se guarda: mejor sin dato que con basura');
 
 console.log(fallos ? `\n${fallos} FALLAS\n` : '\nTodo pasa.\n');
 process.exit(fallos ? 1 : 0);
