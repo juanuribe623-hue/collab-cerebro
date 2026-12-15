@@ -29,7 +29,8 @@ const EMPRESA = '11111111-1111-1111-1111-111111111111';
 /* ------------------------------------------------------------------ */
 /* Base de mentira                                                     */
 /* ------------------------------------------------------------------ */
-const BASE = { wa_config: [], wa_chats: [], wa_mensajes: [], wa_origenes: [] };
+const BASE = { wa_config: [], wa_chats: [], wa_mensajes: [], wa_origenes: [], wa_anuncios: [] };
+let sinTablaAnuncios = false;
 let faltanColumnas = false;
 const NUEVAS = { wa_mensajes: ['wamid', 'estado', 'falla_codigo', 'falla_motivo', 'plantilla'], wa_chats: ['wa_user_id'] };
 let reloj = Date.parse('2026-12-15T15:00:00Z'), sec = 0;
@@ -41,12 +42,13 @@ function consulta(tabla) {
   const q = { filtros: [], orden: null, tope: null, accion: 'select', fila: null, cambio: null };
   const filas = () => BASE[tabla].filter(f => q.filtros.every(fn => fn(f)));
   const correr = () => {
+    if (tabla === 'wa_anuncios' && sinTablaAnuncios) return { data: null, error: { message: 'relation "wa_anuncios" does not exist' } };
     const cols = q.filtros.map(f => f.col).filter(Boolean);
     if (faltaAlguna(tabla, cols)) return { data: null, error: { message: `column ${tabla}.${cols[0]} does not exist` } };
     if (q.accion === 'insert') {
       if (faltaAlguna(tabla, Object.keys(q.fila))) return { data: null, error: { message: `Could not find the 'wamid' column of '${tabla}'` } };
       const f = { id: uuid(), ...q.fila };
-      if (tabla === 'wa_mensajes') f.ts = f.ts || ahoraIso();
+      if (tabla === 'wa_mensajes' || tabla === 'wa_origenes') f.ts = f.ts || ahoraIso();
       if (tabla === 'wa_chats') Object.assign(f, { tomado: false, no_leido: false, silencio_hasta: null, escalado_hasta: null, ...q.fila, id: f.id });
       BASE[tabla].push(f);
       return { data: [f], error: null };
@@ -135,7 +137,8 @@ const callar = fn => async (...a) => {   /* las pruebas provocan errores a propo
 };
 
 function limpiar() {
-  BASE.wa_chats.length = BASE.wa_mensajes.length = BASE.wa_origenes.length = 0;
+  BASE.wa_chats.length = BASE.wa_mensajes.length = BASE.wa_origenes.length = BASE.wa_anuncios.length = 0;
+  sinTablaAnuncios = false; T.olvidarAnuncios();
   BASE.wa_config.length = 0;
   BASE.wa_config.push({ company_id: EMPRESA, activo: true, nombre_bot: 'Pris', nombre_humano: 'Gabi',
                         horario: { modo: 'siempre' }, silencio_min: 45, escalamiento_min: 90, catalogo: null });
@@ -359,6 +362,60 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   ok(true, 'los avisos de entrega no revientan');
   await atender({ id: 'wamid.SINNUM3', type: 'text', text: { body: 'Hola' }, from_user_id: 'CO.123456789' }, valor('Eliana'));
   ok(BASE.wa_chats.length === 2 && ENVIOS[1].recipient === 'CO.123456789', 'y un contacto sin numero se atiende igual');
+
+  /* ---------------------------------------------------------------- */
+  console.log('\nDe cual anuncio llego (15 de diciembre de 2026)');
+  const G2 = '120252088543080615';
+  const delAnuncio = (texto, extra = {}) => entrante(texto, { referral: {
+    source_type: 'ad', source_id: G2, headline: 'Casa Precis Calle 79', body: 'Esto es lo que acaba de entrar a la Calle 79.',
+    source_url: 'https://fb.me/abc123', media_type: 'video', thumbnail_url: 'https://scontent.xx.fbcdn.net/v/t1/mini.jpg', ...extra } });
+
+  ok(T.enlaceDeMeta('https://fb.me/abc') && T.enlaceDeMeta('https://www.facebook.com/x/posts/1') && T.enlaceDeMeta('https://www.instagram.com/p/x/'), 'los enlaces de Meta se aceptan');
+  ok(!T.enlaceDeMeta('https://evil.com/fb.me') && !T.enlaceDeMeta('http://fb.me/abc') && !T.enlaceDeMeta('javascript:alert(1)') &&
+     !T.enlaceDeMeta('https://fb.me.evil.com/x') && !T.enlaceDeMeta('https://facebook.com@evil.com/x') && !T.enlaceDeMeta(''),
+     'un enlace que no es de Meta, o que lo aparenta, no entra a la bandeja');
+  ok(T.imagenDeMeta('https://scontent.xx.fbcdn.net/a.jpg') && !T.imagenDeMeta('https://evil.com/a.jpg'), 'con la imagen del anuncio pasa lo mismo');
+
+  limpiar();
+  BASE.wa_anuncios.push({ company_id: EMPRESA, anuncio_id: G2, tipo: 'ad', nombre: 'Lo que llegó esta semana (G2)', tienda: 'Calle 79',
+                          muestra: 'vestido verde de Mawina, bolso tejido de Vesper' });
+  await atender(delAnuncio('Hola'));
+  const ficha = BASE.wa_anuncios[0];
+  ok(BASE.wa_anuncios.length === 1 && ficha.url === 'https://fb.me/abc123' && /fbcdn/.test(ficha.miniatura) && ficha.tipo_media === 'video',
+     'al llegar alguien por el anuncio, la ficha guarda el enlace y la imagen');
+  ok(ficha.nombre === 'Lo que llegó esta semana (G2)' && /Mawina/.test(ficha.muestra) && /acaba de entrar/.test(ficha.cuerpo),
+     'sin pisar el nombre ni lo que el equipo escribio que muestra');
+  ok(/Calle 79/.test(MODELO[0].system) && /vestido verde de Mawina/.test(MODELO[0].system), 'el asistente sabe de que tienda es y que piezas muestra');
+  await atender(entrante('¿Está disponible?'));
+  ok(/DE DÓNDE VIENE/.test(MODELO[1].system) && /vestido verde de Mawina/.test(MODELO[1].system),
+     'y lo sigue sabiendo en el segundo mensaje, que es cuando preguntan "¿esta disponible?"');
+  ok(/cuál de esas piezas/.test(MODELO[1].system), 'con la instruccion de preguntar cual de esas piezas, en vez de adivinar');
+  const vista = await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0]);
+  ok(vista.nombre === 'Lo que llegó esta semana (G2)' && vista.tienda === 'Calle 79' && vista.url === 'https://fb.me/abc123' && /Mawina/.test(vista.muestra) && /acaba de entrar/.test(vista.cuerpo),
+     'la bandeja recibe nombre, tienda, texto, enlace y piezas');
+
+  limpiar();
+  await atender(delAnuncio('Hola', { source_url: 'https://evil.com/phish', thumbnail_url: 'https://evil.com/x.jpg' }));
+  ok(BASE.wa_anuncios.length === 1 && !BASE.wa_anuncios[0].url && !BASE.wa_anuncios[0].miniatura, 'un anuncio nuevo crea su ficha sola, y un enlace ajeno no se guarda');
+  ok(/pantallazo/.test(MODELO[0].system), 'sin piezas escritas, el asistente pide que le digan cual o un pantallazo');
+
+  limpiar(); sinTablaAnuncios = true;
+  await atender(delAnuncio('Hola'));
+  await atender(entrante('¿Está disponible?'));
+  ok(ENVIOS.length === 2, 'sin la tabla nueva todo sigue funcionando');
+  ok(/DE DÓNDE VIENE/.test(MODELO[1].system) && /acaba de entrar/.test(MODELO[1].system), 'y el asistente igual recuerda el anuncio en el segundo mensaje');
+  const sinFicha = await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0]);
+  ok(sinFicha && sinFicha.id === G2 && /acaba de entrar/.test(sinFicha.cuerpo) && !sinFicha.nombre, 'y la bandeja muestra el texto del anuncio aunque no tenga ficha');
+
+  limpiar();
+  await atender(delAnuncio('Hola'));
+  BASE.wa_chats[0].origen_en = new Date(Date.now() - 9 * 24 * 3600000).toISOString();
+  await atender(entrante('Hola otra vez'));
+  ok(!/DE DÓNDE VIENE/.test(MODELO[1].system), 'pasada una semana ya no se le habla del anuncio');
+
+  limpiar();
+  await atender(entrante('Hola'));
+  ok(!/DE DÓNDE VIENE/.test(MODELO[0].system) && (await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0])) === null, 'quien no llego por un anuncio no tiene nada de esto');
 
   console.log(fallos ? `\n${fallos} prueba(s) fallaron.\n` : '\nTodo en orden.\n');
   process.exit(fallos ? 1 : 0);

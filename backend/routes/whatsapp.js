@@ -83,10 +83,17 @@ function textoDeOrigen(origen) {
   return [
     `DE DÓNDE VIENE ESTA PERSONA: ${fuente}. No te escribió en frío.`,
     vio ? `Lo que vio antes de escribirte: "${vio}"` : null,
+    origen.tienda ? `Ese anuncio es de la tienda ${origen.tienda}.` : null,
+    origen.muestra ? `Las piezas que se ven en ese anuncio: ${origen.muestra}` : null,
     'Ya vio esa oferta y por eso está escribiendo. No la saludes como si llegara',
     'de cero ni le preguntes en qué le puedes ayudar: retoma eso de una y sé',
     'concreta. Lo que tienes que lograr es que pase por la tienda, no que se',
     'ponga a explorar el catálogo.',
+    /* El 15 de diciembre de 2026 la gente llegaba del anuncio preguntando
+       "¿está disponible?" y nadie sabia de cual pieza hablaba. */
+    origen.muestra
+      ? 'Si pregunta "¿está disponible?" o "¿cuánto vale?" sin decir de qué, se refiere a algo de ese anuncio. No adivines ni busques a ciegas: pregúntale cuál de esas piezas le gustó, nombrándolas.'
+      : 'Si pregunta "¿está disponible?" o "¿cuánto vale?" sin decir de qué, se refiere a algo que vio en ese anuncio y tú no sabes cuál. No adivines ni busques a ciegas: pídele que te diga cuál pieza del video le gustó o que te mande un pantallazo.',
   ].filter(Boolean).join('\n');
 }
 
@@ -730,6 +737,7 @@ async function guardarOrigen(companyId, chat, origen) {
        pasaria en silencio y nos enterariamos cuando falte la data. */
     if (error) throw new Error(error.message);
     console.log('[wa origen] guardado', origen.tipo, origen.anuncioId || 'sin id');
+    await recordarAnuncio(companyId, origen);
 
     if (!chat.origen_tipo) {
       const { error: e2 } = await supabase.from('wa_chats').update({
@@ -742,6 +750,96 @@ async function guardarOrigen(companyId, chat, origen) {
     }
   } catch (e) {
     console.error('[wa origen] NO SE PUDO GUARDAR:', e.message);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* El catalogo de anuncios                                             */
+/* ------------------------------------------------------------------ */
+/* Quien llega por un anuncio pregunta "¿esta disponible?" y no dice que. La
+   bandeja decia "Llego por un anuncio" y nada mas, y ni eso cuando alguien
+   tomaba el chat. Aqui se guarda una ficha por anuncio: como se llama, de que
+   tienda es, el enlace para verlo, su imagen y, lo mas util, QUE PIEZAS
+   MUESTRA, que lo escribe el equipo una sola vez desde la bandeja.
+
+   La ficha se llena sola la primera vez que alguien llega por ese anuncio, con
+   lo que manda Meta. Todo es tolerante a que la tabla no exista todavia
+   (db/whatsapp-anuncios.sql): sin ella la bandeja muestra lo que ya sabia. */
+let anunciosCache = { company: null, ts: 0, mapa: new Map() };
+
+async function anunciosDe(companyId) {
+  if (anunciosCache.company === companyId && Date.now() - anunciosCache.ts < 30000) return anunciosCache.mapa;
+  const { data, error } = await supabase.from('wa_anuncios').select('*').eq('company_id', companyId).limit(500);
+  const mapa = new Map();
+  if (!error) (data || []).forEach(a => mapa.set(a.anuncio_id, a));
+  anunciosCache = { company: companyId, ts: Date.now(), mapa };
+  return mapa;
+}
+
+async function recordarAnuncio(companyId, origen) {
+  if (!origen || !origen.anuncioId) return;
+  try {
+    const { data: ya, error } = await supabase.from('wa_anuncios').select('*')
+      .eq('company_id', companyId).eq('anuncio_id', origen.anuncioId).maybeSingle();
+    if (error) return;   /* la tabla todavia no existe */
+    /* El enlace y la imagen se refrescan siempre: los de Meta se vencen y el
+       mas reciente es el que sirve. Nombre, tienda y lo que muestra son del
+       equipo y aqui no se tocan. */
+    const datos = { actualizado_en: new Date().toISOString() };
+    if (origen.titular)   datos.titular    = origen.titular;
+    if (origen.cuerpo)    datos.cuerpo     = origen.cuerpo;
+    if (origen.url)       datos.url        = origen.url;
+    if (origen.miniatura) datos.miniatura  = origen.miniatura;
+    if (origen.media)     datos.tipo_media = origen.media;
+    if (ya) await supabase.from('wa_anuncios').update(datos).eq('company_id', companyId).eq('anuncio_id', origen.anuncioId);
+    else    await supabase.from('wa_anuncios').insert({ company_id: companyId, anuncio_id: origen.anuncioId, tipo: origen.tipo, ...datos });
+    anunciosCache.ts = 0;
+  } catch (e) { console.warn('[wa anuncio] no se pudo guardar la ficha:', e.message); }
+}
+
+/* Lo que se sabe del anuncio por el que llego esta conversacion, para la
+   bandeja y para el asistente. null si no llego por ninguno. */
+async function anuncioDelChat(companyId, chat) {
+  if (!chat || !chat.origen_tipo) return null;
+  const ficha = (chat.origen_anuncio && (await anunciosDe(companyId)).get(chat.origen_anuncio)) || {};
+  let cuerpo = ficha.cuerpo || null;
+  if (!cuerpo) {
+    /* Conversaciones de antes de que existiera la ficha: el texto del anuncio
+       quedo guardado en el origen. */
+    const { data } = await supabase.from('wa_origenes').select('cuerpo, ts')
+      .eq('chat_id', chat.id).order('ts', { ascending: false }).limit(1);
+    cuerpo = (data && data[0] && data[0].cuerpo) || null;
+  }
+  return {
+    id: chat.origen_anuncio || null, tipo: chat.origen_tipo, en: chat.origen_en || null,
+    nombre: ficha.nombre || null, tienda: ficha.tienda || null,
+    titular: ficha.titular || chat.origen_titular || null, cuerpo,
+    url: enlaceDeMeta(ficha.url), miniatura: imagenDeMeta(ficha.miniatura),
+    muestra: ficha.muestra || null,
+  };
+}
+
+/* El origen solo llega con el primer mensaje. Del segundo en adelante el
+   asistente ya no sabia que la persona venia de un anuncio, justo cuando
+   pregunta "¿esta disponible?". Mientras el origen sea reciente, se le
+   recuerda en cada respuesta. */
+const ORIGEN_VIGENTE_MS = 7 * 24 * 3600 * 1000;
+async function origenParaElAsistente(companyId, chat, origen) {
+  try {
+    const a = await anuncioDelChat(companyId, chat.origen_tipo ? chat
+      : (origen ? { ...chat, origen_tipo: origen.tipo, origen_anuncio: origen.anuncioId, origen_titular: origen.titular } : chat));
+    if (!a) return origen || null;
+    if (!origen && !(a.en && Date.now() - new Date(a.en).getTime() < ORIGEN_VIGENTE_MS)) return null;
+    return {
+      tipo: a.tipo,
+      titular: (origen && origen.titular) || textoDeAnuncio(a.titular),
+      cuerpo:  (origen && origen.cuerpo)  || textoDeAnuncio(a.cuerpo),
+      tienda:  textoDeAnuncio(a.tienda),
+      muestra: String(a.muestra || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600),
+    };
+  } catch (e) {
+    console.warn('[wa anuncio] no se pudo leer la ficha para el asistente:', e.message);
+    return origen || null;
   }
 }
 
@@ -921,7 +1019,7 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
 
   let salida;
   try {
-    salida = await correrAsistente(cfg, historial, origen);
+    salida = await correrAsistente(cfg, historial, await origenParaElAsistente(chat.company_id, chat, origen));
   } catch (e) {
     console.error('[wa asistente]', e.message);
     const causa = await anotarFallo(cfg, chat, e.message);
@@ -1044,6 +1142,21 @@ const textoDeAnuncio = s => String(s || '')
    mejor que guardar lo que mande cualquiera al webhook. */
 const idDeAnuncio = s => (/^[A-Za-z0-9_]{1,64}$/.test(String(s || '')) ? String(s) : null);
 
+/* El enlace y la imagen del anuncio terminan en la pantalla de quien atiende,
+   y llegan por un webhook publico. Solo se aceptan si son https y de Meta: asi
+   nadie puede colar un enlace propio en la bandeja. Se revisan al guardar y
+   otra vez al mostrar. */
+function urlDe(u, dominios) {
+  try {
+    const x = new URL(String(u || ''));
+    if (x.protocol !== 'https:' || x.username || x.password) return null;
+    const h = x.hostname.toLowerCase();
+    return dominios.some(d => h === d || h.endsWith('.' + d)) ? x.href.slice(0, 1500) : null;
+  } catch (e) { return null; }
+}
+const enlaceDeMeta = u => urlDe(u, ['facebook.com', 'fb.me', 'fb.com', 'instagram.com']);
+const imagenDeMeta = u => urlDe(u, ['fbcdn.net', 'cdninstagram.com', 'fbsbx.com', 'facebook.com']);
+
 /**
  * Meta manda "referral" en el primer mensaje de quien llega por un anuncio de
  * clic a WhatsApp, o desde una publicacion. Es la unica forma de distinguir a
@@ -1067,6 +1180,11 @@ function origenDe(msg) {
        el juego de caracteres porque viene de un webhook publico: los ids de
        Meta son digitos (anuncios) o digitos con guion bajo (publicaciones). */
     anuncioId: idDeAnuncio(r.source_id),
+    /* Para que quien atiende pueda VER el anuncio: el enlace a la pieza y su
+       imagen. En un video Meta manda la miniatura; en una imagen, la imagen. */
+    url:       enlaceDeMeta(r.source_url),
+    miniatura: imagenDeMeta(r.thumbnail_url) || imagenDeMeta(r.image_url),
+    media:     /^(image|video)$/.test(String(r.media_type || '')) ? r.media_type : null,
   };
 }
 
@@ -1356,6 +1474,7 @@ router.get('/chats', async (req, res) => {
 
   const porChat = new Map();
   (ultimos || []).forEach(m => { if (!porChat.has(m.chat_id)) porChat.set(m.chat_id, m); });
+  const anuncios = chats.some(c => c.origen_anuncio) ? await anunciosDe(req.companyId) : new Map();
 
   res.json({
     chats: chats.map(c => {
@@ -1370,6 +1489,9 @@ router.get('/chats', async (req, res) => {
         /* 'ad' si la conversacion nacio de un anuncio. Quien atiende lo ve en
            la lista y sabe que esa persona ya vio una pieza concreta. */
         origen: c.origen_tipo || null,
+        /* Cual anuncio y de que tienda, para verlo desde la lista. */
+        anuncio: ((anuncios.get(c.origen_anuncio) || {}).nombre) || null,
+        anuncio_tienda: ((anuncios.get(c.origen_anuncio) || {}).tienda) || null,
         /* Escribe sin mostrar su celular: no hay numero que mostrar. */
         sin_numero: esBSUID(c.telefono),
         /* El asistente intento contestar y no pudo. Hay que escribirle. */
@@ -1398,9 +1520,15 @@ router.get('/chats/:id', async (req, res) => {
 
   const ap = aperturaDe();
   const ya = ap ? aperturaEnviada(mensajes, ap.plantilla) : null;
+  let anuncio = null;
+  try { anuncio = await anuncioDelChat(req.companyId, chat); }
+  catch (e) { console.warn('[wa anuncio]', e.message); }
 
   res.json({
     chat: {
+      /* El anuncio por el que llego: nombre, tienda, texto, enlace, imagen y
+         las piezas que muestra. null si no llego por ninguno. */
+      anuncio,
       id: chat.id, telefono: chat.telefono, nombre: chat.nombre || '',
       sin_numero: esBSUID(chat.telefono),
       tomado: chat.tomado, silencio_hasta: chat.silencio_hasta,
@@ -1425,6 +1553,31 @@ router.get('/chats/:id', async (req, res) => {
       aprobado: Boolean(m.plantilla),
     })),
   });
+});
+
+/* Lo que el equipo sabe de un anuncio y Meta no dice: como lo llaman, de que
+   tienda es y, sobre todo, que piezas se ven. Se escribe una vez y lo ven
+   todos en cada conversacion que llegue por ese anuncio. Tambien lo lee el
+   asistente. */
+router.put('/anuncios/:id', async (req, res) => {
+  const id = idDeAnuncio(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Ese anuncio no existe' });
+  const b = req.body || {};
+  const texto = (v, max) => String(v == null ? '' : v).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim().slice(0, max);
+  const datos = { actualizado_en: new Date().toISOString() };
+  if (b.muestra !== undefined) datos.muestra = texto(b.muestra, 600) || null;
+  if (b.nombre  !== undefined) datos.nombre  = texto(b.nombre, 80)   || null;
+  if (b.tienda  !== undefined) datos.tienda  = texto(b.tienda, 40)   || null;
+
+  const { data: ya, error } = await supabase.from('wa_anuncios').select('anuncio_id')
+    .eq('company_id', req.companyId).eq('anuncio_id', id).maybeSingle();
+  if (error) return res.status(503).json({ error: 'Todavía no se puede guardar: falta preparar la base de datos. Avísale a Collab.' });
+  const r = ya
+    ? await supabase.from('wa_anuncios').update(datos).eq('company_id', req.companyId).eq('anuncio_id', id)
+    : await supabase.from('wa_anuncios').insert({ company_id: req.companyId, anuncio_id: id, tipo: 'ad', ...datos });
+  if (r.error) return res.status(500).json({ error: 'No se pudo guardar.' });
+  anunciosCache.ts = 0;
+  res.json({ ok: true });
 });
 
 /* ------------------------------------------------------------------ */
@@ -1799,5 +1952,7 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          aperturaDe, textoDeApertura, ventanaAbierta, nombreSaludo,
                          aperturaEnviada, aperturaBloqueada, anotarEstados, atenderMensaje,
                          pensando, fallos, conLoPendienteAlFinal, fotosQueVienenAlCaso,
+                         enlaceDeMeta, imagenDeMeta, anuncioDelChat, origenParaElAsistente,
+                         olvidarAnuncios: () => { anunciosCache.ts = 0; },
                          conTildes, tallaDelMensaje,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };

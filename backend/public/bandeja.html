@@ -118,6 +118,20 @@
   .aviso.silencio{background:#FCEFE7;color:var(--terra)}
   .aviso.ayuda{background:var(--rojo);color:#fff}
   .aviso.pauta{background:var(--pale);color:var(--navy)}
+  /* el anuncio por el que llego la persona: siempre a la vista */
+  .anuncio{display:flex;gap:10px;align-items:flex-start;padding:9px 12px;background:var(--pale);border-bottom:1px solid var(--line);flex-shrink:0;font-size:13px;color:var(--slate)}
+  .an-img{width:54px;height:54px;border-radius:8px;object-fit:cover;flex-shrink:0;background:#dfe6f3}
+  .an-txt{flex:1;min-width:0}
+  .an-k{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--navy)}
+  .an-nombre{font-weight:700;color:var(--ink);font-size:14px}
+  .an-cuerpo{color:var(--gray);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:1px}
+  .an-cuerpo.todo{display:block}
+  .an-muestra{margin-top:4px}
+  .an-muestra.falta{color:var(--terra)}
+  .an-acc{display:flex;gap:14px;align-items:center;margin-top:5px;flex-wrap:wrap}
+  .an-acc a,.an-acc button{font-size:13px;font-weight:700;color:var(--navy);background:none;border:none;padding:4px 0;text-decoration:underline}
+  .an-form textarea{width:100%;margin-top:5px;padding:9px 10px;border:1px solid var(--line);border-radius:10px;font-size:16px;font-family:inherit;resize:vertical;min-height:64px;background:#fff}
+  .an-form .an-acc button.principal{background:var(--navy);color:#fff;text-decoration:none;border-radius:16px;padding:7px 14px}
   .msgs{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 6px;display:flex;flex-direction:column;gap:7px;position:relative}
   .dia{align-self:center;font-size:11.5px;font-weight:600;color:var(--gray);background:#E4EAF4;border-radius:10px;padding:3px 10px;margin:6px 0 2px}
   .nota{align-self:center;max-width:88%;font-size:12px;color:var(--gray);background:#fff;border:1px dashed var(--line);
@@ -223,6 +237,7 @@
       <label class="tomar"><span>Atender yo</span><input type="checkbox" id="tomarChk"></label>
     </div>
     <div class="aviso oculto" id="hiloAviso"></div>
+    <div class="anuncio oculto" id="hiloAnuncio"></div>
     <div class="msgs" id="msgs"></div>
     <div class="ventana oculto" id="ventana">
       <span id="ventanaTexto"></span>
@@ -420,7 +435,7 @@ function pintarLista(){
       (c.escalado && !c.tomado) ? '<span class="marca ayuda">Pide ayuda</span>' : '',
       c.ultimo_estado==='failed' ? '<span class="marca falla">El último mensaje no le llegó</span>' : '',
       c.tomado ? '<span class="marca mia">La atiendes tú</span>' : '',
-      c.origen==='ad' ? '<span class="marca pauta">Llegó por un anuncio</span>' : '',
+      c.origen==='ad' ? `<span class="marca pauta">${c.anuncio ? 'Anuncio: ' + esc(c.anuncio) + (c.anuncio_tienda ? ' · ' + esc(c.anuncio_tienda) : '') : 'Llegó por un anuncio'}</span>` : '',
     ].join('');
     return `<button class="item${c.no_leido?' sin-leer':''}${String(c.id)===String(ACTIVO)?' activo':''}" data-id="${esc(c.id)}">
       <div class="item-1"><span class="item-nombre">${esc(nombre)}</span><span class="item-hora">${esc(cuando(c.ts))}</span></div>
@@ -458,6 +473,7 @@ async function abrirChat(id, empujar){
   $('hiloNombre').textContent = c ? nombreDe(c) : '';
   $('hiloTel').textContent = c && c.nombre ? telDe(c) : '';
   $('hiloAviso').classList.add('oculto');
+  EDITANDO = false; pintarAnuncio(null);
   pintarVentana(null);
   $('msgs').innerHTML = '<div class="vacio">Cargando...</div>';
   $('texto').value = ''; ajustarAlto();
@@ -501,6 +517,7 @@ async function cargarHilo(primera){
   $('hiloTel').textContent = chat.nombre ? telDe(chat) : '';
   $('tomarChk').checked = Boolean(chat.tomado);
   pintarVentana(chat);
+  pintarAnuncio(chat.anuncio || (chat.origen_tipo ? { tipo: chat.origen_tipo, titular: chat.origen_titular } : null));
 
   const aviso = $('hiloAviso');
   const ultimo = msgs[msgs.length-1];
@@ -513,9 +530,6 @@ async function cargarHilo(primera){
   }else if(chat.escalado){
     aviso.className = 'aviso ayuda';
     aviso.textContent = `${NOMBRES.bot} pidió ayuda y está esperando. Si nadie responde, retoma a las ${hhmm(new Date(chat.escalado_hasta))}`;
-  }else if(chat.origen_tipo==='ad'){
-    aviso.className = 'aviso pauta';
-    aviso.textContent = 'Llegó por un anuncio' + (chat.origen_titular ? `: "${chat.origen_titular}"` : '.');
   }else{
     aviso.className = 'aviso oculto';
   }
@@ -606,6 +620,65 @@ function cargarMedia(){
     }
   });
 }
+
+/* DE CUAL ANUNCIO LLEGO.
+   La gente llega del anuncio preguntando "¿esta disponible?" sin decir que.
+   Antes la bandeja solo decia "Llego por un anuncio", y ni eso cuando alguien
+   tomaba la conversacion. Esta franja queda siempre a la vista: cual anuncio,
+   de que tienda, su imagen, el enlace para verlo y las piezas que muestra.
+   Eso ultimo lo escribe cualquiera del equipo una vez y lo ven todos, en
+   todas las conversaciones que lleguen por ese anuncio. */
+let firmaAnuncio = '', EDITANDO = false, ANUNCIO = null;
+function pintarAnuncio(a){
+  if(EDITANDO) return;                       // no se le borra lo que esta escribiendo
+  const caja = $('hiloAnuncio');
+  const firma = JSON.stringify(a || null);
+  if(firma === firmaAnuncio) return;
+  firmaAnuncio = firma; ANUNCIO = a || null;
+  if(!a){ caja.classList.add('oculto'); caja.innerHTML = ''; return; }
+  const titulo = a.nombre || a.titular || (a.tipo==='post' ? 'Una publicación de la marca' : 'Un anuncio');
+  caja.innerHTML =
+    (a.miniatura ? `<img class="an-img" src="${esc(a.miniatura)}" alt="" referrerpolicy="no-referrer">` : '') +
+    `<div class="an-txt">
+      <div class="an-k">${a.tipo==='post' ? 'Llegó por una publicación' : 'Llegó por el anuncio'}${a.tienda ? ' · ' + esc(a.tienda) : ''}</div>
+      <div class="an-nombre">${esc(titulo)}</div>
+      ${a.cuerpo ? `<div class="an-cuerpo" id="anCuerpo">${esc(a.cuerpo)}</div>` : ''}
+      ${a.id ? `<div class="an-muestra${a.muestra ? '' : ' falta'}">${a.muestra ? '<b>Muestra:</b> ' + esc(a.muestra) : 'Nadie ha escrito todavía qué piezas se ven en este anuncio.'}</div>` : ''}
+      <div class="an-acc">
+        ${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">Ver el anuncio</a>` : ''}
+        ${a.id ? `<button id="anEditar">${a.muestra ? 'Corregir qué muestra' : 'Escribir qué muestra'}</button>` : ''}
+      </div>
+    </div>`;
+  /* Las imagenes de Meta se vencen. Si ya no carga, se quita y queda el texto. */
+  const img = caja.querySelector('.an-img'); if(img) img.addEventListener('error', ()=> img.remove());
+  caja.classList.remove('oculto');
+}
+$('hiloAnuncio').addEventListener('click', async e=>{
+  const caja = $('hiloAnuncio');
+  if(e.target.id === 'anCuerpo'){ e.target.classList.toggle('todo'); return; }   // tocar el texto lo muestra completo
+  if(e.target.id === 'anEditar' && ANUNCIO && ANUNCIO.id){
+    EDITANDO = true;
+    const txt = caja.querySelector('.an-txt');
+    txt.querySelector('.an-muestra').remove(); txt.querySelector('.an-acc').remove();
+    const f = document.createElement('div'); f.className = 'an-form';
+    f.innerHTML = `<textarea id="anTexto" maxlength="600" placeholder="Las piezas que se ven, en orden. Ej.: vestido verde de Mawina, bolso tejido de Vesper, aretes dorados de Ágata"></textarea>
+      <div class="an-acc"><button class="principal" id="anGuardar">Guardar</button><button id="anCancelar">Cancelar</button></div>`;
+    txt.appendChild(f);
+    const t = $('anTexto'); t.value = ANUNCIO.muestra || ''; t.focus();
+    return;
+  }
+  if(e.target.id === 'anCancelar'){ EDITANDO = false; firmaAnuncio = ''; pintarAnuncio(ANUNCIO); return; }
+  if(e.target.id === 'anGuardar' && ANUNCIO && ANUNCIO.id){
+    const btn = e.target; btn.disabled = true;
+    const muestra = $('anTexto').value.trim();
+    try{
+      await api('/api/whatsapp/anuncios/' + encodeURIComponent(ANUNCIO.id), {method:'PUT', body:{muestra}});
+      EDITANDO = false; firmaAnuncio = '';
+      pintarAnuncio({...ANUNCIO, muestra: muestra || null});
+      toast('Guardado. Lo ve todo el equipo en las conversaciones de este anuncio.');
+    }catch(err){ toast('No se guardó: ' + err.message); btn.disabled = false; }
+  }
+});
 
 /* PASARON 24 HORAS.
    WhatsApp solo deja escribirle texto libre a alguien que escribio en las
