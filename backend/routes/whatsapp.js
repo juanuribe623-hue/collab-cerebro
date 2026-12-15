@@ -20,6 +20,7 @@
  *   WHATSAPP_COMPANY_ID    empresa a la que entran los mensajes de esa linea
  */
 const router   = require('express').Router();
+const crypto   = require('crypto');
 const supabase = require('./_supabase');
 const catalogo = require('./_catalogo');
 const media    = require('./_media');
@@ -434,8 +435,12 @@ function tallaDelMensaje(texto) {
   return m ? m[1].toLowerCase() : null;
 }
 
-async function correrAsistente(cfg, historial, origen) {
+async function correrAsistente(cfg, historialCompleto, origen) {
   const system = armarSystem(cfg, origen);
+  /* El aviso de "no pudo responder" es para quien mira la bandeja. Si entrara
+     al historial quedaria como ultimo turno del asistente y el reintento
+     creeria que ya no hay nada que contestar. */
+  const historial = historialCompleto.filter(m => !esAvisoDeFallo(m));
   const messages = historial.slice(-MAX_TURNOS).map(m => ({
     role: m.de === 'cliente' ? 'user' : 'assistant',
     content: String(m.texto || '').slice(0, 1500) || '(sin texto)',
@@ -522,7 +527,7 @@ async function enviarWhatsApp(telefono, texto) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      messaging_product: 'whatsapp', to: telefono,
+      messaging_product: 'whatsapp', ...destinoWA(telefono),
       text: { body: String(texto).slice(0, 4000) },
     }),
   });
@@ -531,11 +536,11 @@ async function enviarWhatsApp(telefono, texto) {
     console.error('[wa] envio fallo', r.status, t.slice(0, 300));
     let error = 'No se pudo enviar el mensaje.';
     if (/131047|re-?engag|24[\s-]?hour/i.test(t)) {
-      error = 'Pasaron mas de 24 horas desde el ultimo mensaje del cliente. WhatsApp solo permite plantillas aprobadas en ese caso.';
+      error = 'Pasaron más de 24 horas desde el último mensaje del cliente. WhatsApp solo deja escribirle cuando vuelva a escribir.';
     }
     return { ok: false, error };
   }
-  return { ok: true };
+  return { ok: true, wamid: await wamidDe(r) };
 }
 
 /* Meta descarga la imagen desde el link, asi que tiene que ser publica y
@@ -551,7 +556,7 @@ async function enviarImagen(telefono, url, pie) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      messaging_product: 'whatsapp', to: telefono,
+      messaging_product: 'whatsapp', ...destinoWA(telefono),
       type: 'image', image: { link: url, caption: String(pie).slice(0, 1000) },
     }),
   });
@@ -559,7 +564,7 @@ async function enviarImagen(telefono, url, pie) {
     console.error('[wa] foto fallo', r.status, (await r.text().catch(() => '')).slice(0, 200));
     return { ok: false, error: 'No se pudo enviar la foto.' };
   }
-  return { ok: true };
+  return { ok: true, wamid: await wamidDe(r) };
 }
 
 /* Pie de foto: lo unico donde el cliente ve precio y link. El texto del
@@ -589,10 +594,20 @@ function pieDeFoto(p) {
 /* Acceso a datos                                                      */
 /* ------------------------------------------------------------------ */
 
+const { esBSUID, destinoWA, wamidDe } = media;
 const normTel = t => String(t || '').replace(/\D/g, '');
+/* La llave de la conversacion: el celular en digitos o, si la persona escribe
+   sin mostrar su numero, su identificador de WhatsApp tal cual. */
+const llaveChat = t => (esBSUID(t) ? String(t).trim() : normTel(t));
+
+/* WhatsApp solo deja escribir texto libre si el cliente escribio en las
+   ultimas 24 horas. */
+const VENTANA_MS = 24 * 3600 * 1000;
+const dentroDeVentana = (ts, ahora = Date.now()) =>
+  Boolean(ts) && ahora - new Date(ts).getTime() < VENTANA_MS;
 
 async function buscarOCrearChat(companyId, telefono, nombre) {
-  const tel = normTel(telefono);
+  const tel = llaveChat(telefono);
   const { data: existente } = await supabase
     .from('wa_chats').select('*')
     .eq('company_id', companyId).eq('telefono', tel).maybeSingle();
@@ -620,16 +635,36 @@ async function agregarMensaje(chat, de, datos, autorId) {
     texto: String(d.texto || '').slice(0, 4000),
     media_id: d.mediaId || null, mime: d.mime || null, filename: d.filename || null,
   };
-  const { data, error } = await supabase.from('wa_mensajes').insert(fila).select().single();
+  /* Columnas del 15 de diciembre de 2026 (db/whatsapp-entrega.sql). Si la
+     base todavia no las tiene, el mensaje se guarda igual sin ellas: lo unico
+     que se pierde es el estado de entrega. Se vuelve a intentar cada diez
+     minutos, asi que correr el SQL no exige reiniciar nada. */
+  const extra = {};
+  if (d.wamid)     { extra.wamid = String(d.wamid).slice(0, 200); if (de !== 'cliente') extra.estado = 'sent'; }
+  if (d.plantilla) extra.plantilla = String(d.plantilla).slice(0, 120);
+  const conExtra = Object.keys(extra).length > 0 && Date.now() > sinColumnasHasta;
+
+  let { data, error } = await supabase.from('wa_mensajes')
+    .insert(conExtra ? { ...fila, ...extra } : fila).select().single();
+  if (error && conExtra) {
+    sinColumnasHasta = Date.now() + 10 * 60000;
+    console.warn('[wa] el mensaje se guarda sin estado de entrega (falta correr db/whatsapp-entrega.sql?):', error.message);
+    ({ data, error } = await supabase.from('wa_mensajes').insert(fila).select().single());
+  }
   if (error) throw new Error(error.message);
   return data;
 }
+let sinColumnasHasta = 0;
 
+/* Los 60 mas recientes, en orden. Antes se pedian "los primeros 60 del mas
+   viejo al mas nuevo": en una conversacion de mas de 60 mensajes el asistente
+   leia solo el principio, no veia lo ultimo que escribio el cliente y se
+   quedaba callado para siempre con esa persona. */
 async function historialDe(chatId) {
   const { data } = await supabase
     .from('wa_mensajes').select('de, texto, tipo, ts')
-    .eq('chat_id', chatId).order('ts', { ascending: true }).limit(60);
-  return data || [];
+    .eq('chat_id', chatId).order('ts', { ascending: false }).limit(60);
+  return (data || []).slice().reverse();
 }
 
 /**
@@ -680,30 +715,175 @@ async function guardarOrigen(companyId, chat, origen) {
   }
 }
 
-async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, origen) {
-  const cfg  = await leerConfig(companyId);
-  /* Una sola linea que responde las tres preguntas de siempre cuando el bot
-     se queda callado: que config cargo (si dice "Asistente" es la empresa
-     equivocada), si esta encendido, y si hay token para enviar de verdad. */
-  console.log('[wa] config', cfg.nombre_bot, 'activo=' + cfg.activo,
-              'modo=' + (modoPrueba() ? 'PRUEBA' : 'real'));
-  const chat = await buscarOCrearChat(companyId, telefono, nombreSugerido);
+/**
+ * Entro una persona del equipo mientras el asistente pensaba?
+ *
+ * El modelo tarda varios segundos en responder. En ese rato quien atiende
+ * pudo abrir el chat, prender "Atender yo" o escribirle al cliente. Si el
+ * asistente manda igual su respuesta, le escribe encima a la persona, que es
+ * justo lo que mas confunde al cliente. Por eso el chat se relee de la base
+ * JUSTO antes de enviar, y si alguien entro, la respuesta se bota.
+ *
+ * Solo mira las dos marcas que pone una persona: tomado y silencio. El
+ * horario y la escalacion ya se revisaron antes de pensar y no cambian en
+ * esos segundos.
+ */
+function personaEntro(chat, ahora = new Date()) {
+  if (!chat) return false;
+  if (chat.tomado) return true;
+  return Boolean(chat.silencio_hasta && new Date(chat.silencio_hasta) > ahora);
+}
 
-  /* Antes de cualquier decision. Una conversacion que entra fuera de horario,
-     o con el chat tomado por una persona, igual vino de un anuncio y tiene que
-     quedar atribuida: si se guardara despues de razonParaCallar, los leads que
-     llegan de noche no contarian para ningun anuncio. */
-  await guardarOrigen(companyId, chat, origen);
+async function alguienTomoElChat(chatId) {
+  const { data, error } = await supabase
+    .from('wa_chats').select('tomado, silencio_hasta').eq('id', chatId).maybeSingle();
+  /* Si la relectura falla no se frena la respuesta: es preferible un mensaje
+     del asistente de mas que un cliente sin respuesta por un error de red. */
+  if (error) { console.warn('[wa] no se pudo releer el chat antes de enviar:', error.message); return false; }
+  return personaEntro(data);
+}
 
-  await agregarMensaje(chat, 'cliente', contenido);
-  await supabase.from('wa_chats')
-    .update({ no_leido: true, ultimo_ts: new Date().toISOString() })
-    .eq('id', chat.id);
+/* ------------------------------------------------------------------ */
+/* Cuando el asistente no logra contestar                               */
+/* ------------------------------------------------------------------ */
+/* Traido de Senzo. El 14 de diciembre de 2026 se acabo el saldo del modelo y
+   alla la bandeja siguio diciendo "esta respondiendo" durante 45 minutos. Aqui
+   pasaba lo mismo en silencio: el cliente esperaba y nadie se enteraba.
 
-  const callar = razonParaCallar(cfg, chat);
-  if (callar) return { chat_id: chat.id, respuesta: null, motivo: callar };
+   Ahora la falla queda escrita en la conversacion (una nota, una sola vez),
+   llega un aviso al celular con el motivo, y el asistente lo vuelve a
+   intentar cada dos minutos mientras el cliente siga sin respuesta. */
+const REINTENTO_MS   = Number(process.env.WHATSAPP_REINTENTO_MS) || 2 * 60 * 1000;
+const MAX_REINTENTOS = 30;
+const fallos = new Map();   /* chat.id -> { intentos, timer } */
 
-  const historial = await historialDe(chat.id);
+function causaDeFallo(detalle) {
+  const d = String(detalle || '');
+  if (/credit balance|billing|insufficient/i.test(d)) return 'saldo';
+  if (/^env[ií]o/i.test(d)) return 'envio';
+  return 'tecnica';
+}
+
+function textoDeFallo(cfg, causa) {
+  const bot = (cfg && cfg.nombre_bot) || 'El asistente';
+  const porque = causa === 'saldo' ? 'se acabó el saldo del servicio. Avísale a Collab'
+               : causa === 'envio' ? 'WhatsApp no dejó enviar el mensaje'
+               : 'hubo una falla técnica';
+  return `[${bot} no pudo responder: ${porque}. Escríbele tú desde aquí.]`;
+}
+
+const esAvisoDeFallo = m => Boolean(m && m.tipo === 'nota' && /no pudo responder/.test(m.texto || ''));
+
+function olvidarFallo(chatId) {
+  const f = fallos.get(chatId);
+  if (f) { clearTimeout(f.timer); fallos.delete(chatId); }
+}
+
+async function anotarFallo(cfg, chat, detalle) {
+  const causa = causaDeFallo(detalle);
+  const f = fallos.get(chat.id) || { intentos: 0, timer: null };
+  f.intentos++;
+  fallos.set(chat.id, f);
+  if (f.intentos === 1) {
+    console.error(`[wa] ALERTA: el asistente no pudo responder en el chat ${chat.id} (${causa}). Queda marcado en la bandeja.`);
+    try {
+      await agregarMensaje(chat, 'bot', { tipo: 'nota', texto: textoDeFallo(cfg, causa) });
+      await supabase.from('wa_chats').update({ no_leido: true }).eq('id', chat.id);
+    } catch (e) { console.error('[wa] no se pudo anotar la falla:', e.message); }
+  }
+  clearTimeout(f.timer);
+  if (f.intentos <= MAX_REINTENTOS) {
+    f.timer = setTimeout(() => reintentar(chat.company_id, chat.id), REINTENTO_MS);
+    if (f.timer.unref) f.timer.unref();
+  }
+  return causa;
+}
+
+async function reintentar(companyId, chatId) {
+  try {
+    if (pensando.has(chatId)) return;   /* llego otro mensaje y ya esta en eso */
+    const { data: chat } = await supabase.from('wa_chats').select('*').eq('id', chatId).maybeSingle();
+    if (!chat) return olvidarFallo(chatId);
+    const cfg  = await leerConfig(companyId);
+    const hist = (await historialDe(chatId)).filter(m => !esAvisoDeFallo(m));
+    const ult  = hist[hist.length - 1];
+    /* Alguien ya contesto, una persona tomo el chat, o ya paso tanto tiempo
+       que WhatsApp no dejaria enviar: no hay nada que reintentar. */
+    if (!ult || ult.de !== 'cliente' || razonParaCallar(cfg, chat) || !dentroDeVentana(ult.ts)) {
+      return olvidarFallo(chatId);
+    }
+    const r = await responderConTurno(cfg, chat, null);
+    if (r && r.respuesta) console.log('[wa] el asistente se recupero y respondio, chat', chatId);
+  } catch (e) { console.error('[wa reintento]', e.message); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Una sola respuesta a la vez por conversacion                        */
+/* ------------------------------------------------------------------ */
+/* Quien llega por un anuncio casi siempre manda dos mensajes seguidos: el
+   que trae escrito el anuncio y, tres segundos despues, lo que de verdad
+   quiere preguntar. Antes cada mensaje arrancaba su propia respuesta, las dos
+   en paralelo y sin verse: el cliente recibia dos saludos, los dos con el
+   aviso legal.
+
+   Ahora hay un turno por conversacion. Si llega otro mensaje mientras el
+   asistente piensa, lo que estaba pensando se bota (todavia no habia salido)
+   y se vuelve a pensar con todo lo que el cliente escribio. Si llega cuando
+   la respuesta ya salio, se contesta enseguida en el mismo turno. */
+const pensando = new Map();   /* chat.id -> { llegoOtro } */
+const MAX_DESCARTES  = 2;   /* cuantas veces seguidas se vuelve a pensar antes de responder con lo que haya */
+const MAX_RESPUESTAS = 5;   /* tope de respuestas en un mismo turno, por si acaso */
+
+/* Un mensaje que llego mientras la respuesta anterior iba saliendo queda
+   guardado ANTES que esa respuesta, porque se guardo primero. Leido en ese
+   orden, el historial termina en el asistente y parece que no hay nada que
+   contestar: el cliente se quedaba sin respuesta. Aqui lo que el cliente
+   escribio despues de lo ultimo que se leyo se pasa al final, que es donde va
+   de verdad en la conversacion. */
+function conLoPendienteAlFinal(historial, leidoHasta) {
+  if (!leidoHasta) return historial;
+  const nuevos = historial.filter(m => m.de === 'cliente' && m.ts > leidoHasta);
+  if (!nuevos.length) return historial;
+  return [...historial.filter(m => !nuevos.includes(m)), ...nuevos];
+}
+
+async function responderConTurno(cfg, chat, origen) {
+  const turno = { llegoOtro: false };
+  pensando.set(chat.id, turno);
+  try {
+    let r = null, escalado = false, descartes = 0, respuestas = 0, leidoHasta = null, releer = false;
+    for (;;) {
+      turno.llegoOtro = false;
+      const paso = await responderUnaVez(cfg, chat, origen, turno,
+                                         { sinDescartar: descartes >= MAX_DESCARTES, releer, leidoHasta });
+      releer = true;
+      if (paso.descartada) { descartes++; continue; }
+      descartes = 0;
+      escalado = escalado || Boolean(paso.escalado);
+      r = paso;
+      /* Sin respuesta (fallo, entro una persona, escalo) no hay mas que hacer.
+         Con respuesta y sin mensajes nuevos, tampoco. */
+      if (!paso.respuesta || !turno.llegoOtro || ++respuestas >= MAX_RESPUESTAS) break;
+      leidoHasta = paso.leidoHasta;
+    }
+    const { leidoHasta: _l, ...limpio } = r;
+    return { ...limpio, escalado };
+  } finally {
+    pensando.delete(chat.id);
+  }
+}
+
+async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer, leidoHasta }) {
+  if (releer) {
+    /* En la vuelta anterior pudo escalar o pudo entrar una persona. */
+    const { data: fresco } = await supabase.from('wa_chats').select('*').eq('id', chat.id).maybeSingle();
+    const callar = razonParaCallar(cfg, fresco || chat);
+    if (callar) return { chat_id: chat.id, respuesta: null, motivo: callar };
+  }
+
+  const historial = conLoPendienteAlFinal(await historialDe(chat.id), leidoHasta);
+  /* Hasta donde leyo esta vuelta: lo ultimo que habia escrito el cliente. */
+  const leido = historial.filter(m => m.de === 'cliente').reduce((max, m) => (m.ts > max ? m.ts : max), '') || null;
   /* Las notas internas tambien se guardan con de='bot' y no las ve el cliente.
      Si contaran como un mensaje del bot, una nota en el primer turno haria que
      el aviso legal no se diera nunca. */
@@ -714,15 +894,30 @@ async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, 
     salida = await correrAsistente(cfg, historial, origen);
   } catch (e) {
     console.error('[wa asistente]', e.message);
-    return { chat_id: chat.id, respuesta: null, motivo: 'error del asistente: ' + e.message };
+    const causa = await anotarFallo(cfg, chat, e.message);
+    return { chat_id: chat.id, respuesta: null, falla: causa, motivo: 'error del asistente: ' + e.message };
   }
   if (!salida.texto) return { chat_id: chat.id, respuesta: null, motivo: 'el asistente no genero respuesta' };
 
+  if (turno.llegoOtro && !sinDescartar) {
+    console.log('[wa] el cliente escribio otra vez mientras el asistente pensaba: se vuelve a pensar con todo');
+    return { descartada: true };
+  }
+
+  if (await alguienTomoElChat(chat.id)) {
+    return { chat_id: chat.id, respuesta: null,
+             motivo: 'una persona tomo el chat mientras el asistente pensaba, la respuesta se descarto' };
+  }
+
   const texto = aFormatoWhatsApp(conAvisoLegal(esPrimero, salida.texto, cfg));
   const env = await enviarWhatsApp(chat.telefono, texto);
-  if (!env.ok) return { chat_id: chat.id, respuesta: null, motivo: env.error };
+  if (!env.ok) {
+    const causa = await anotarFallo(cfg, chat, 'envío: ' + env.error);
+    return { chat_id: chat.id, respuesta: null, falla: causa, motivo: env.error };
+  }
 
-  await agregarMensaje(chat, 'bot', texto);
+  await agregarMensaje(chat, 'bot', { texto, wamid: env.wamid });
+  olvidarFallo(chat.id);
 
   /* Las fotos van detras del mensaje, no en vez de el: primero el asistente
      dice algo, despues llega el producto. Si escalo, no se mandan: la
@@ -732,7 +927,7 @@ async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, 
       if (!p.imagen) continue;
       const pie = pieDeFoto(p);
       const e = await enviarImagen(chat.telefono, p.imagen, pie);
-      if (e.ok) await agregarMensaje(chat, 'bot', { tipo: 'image', texto: pie });
+      if (e.ok) await agregarMensaje(chat, 'bot', { tipo: 'image', texto: pie, wamid: e.wamid });
     }
   }
 
@@ -756,7 +951,48 @@ async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, 
     });
   }
 
-  return { chat_id: chat.id, respuesta: texto, escalado: Boolean(salida.escalar) };
+  return { chat_id: chat.id, respuesta: texto, escalado: Boolean(salida.escalar), leidoHasta: leido };
+}
+
+async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, origen, userId) {
+  const cfg  = await leerConfig(companyId);
+  /* Una sola linea que responde las tres preguntas de siempre cuando el bot
+     se queda callado: que config cargo (si dice "Asistente" es la empresa
+     equivocada), si esta encendido, y si hay token para enviar de verdad. */
+  console.log('[wa] config', cfg.nombre_bot, 'activo=' + cfg.activo,
+              'modo=' + (modoPrueba() ? 'PRUEBA' : 'real'));
+  const chat = await buscarOCrearChat(companyId, telefono, nombreSugerido);
+
+  /* Si la persona mostro su celular y ademas llego su identificador de
+     WhatsApp, se guarda: el dia que escriba sin mostrar el numero se le sigue
+     hablando en esta misma conversacion y no en una nueva. Si la columna no
+     existe todavia, no pasa nada. */
+  if (esBSUID(userId) && chat.telefono !== userId && chat.wa_user_id !== userId) {
+    const { error } = await supabase.from('wa_chats').update({ wa_user_id: userId }).eq('id', chat.id);
+    if (!error) chat.wa_user_id = userId;
+  }
+
+  /* Antes de cualquier decision. Una conversacion que entra fuera de horario,
+     o con el chat tomado por una persona, igual vino de un anuncio y tiene que
+     quedar atribuida: si se guardara despues de razonParaCallar, los leads que
+     llegan de noche no contarian para ningun anuncio. */
+  await guardarOrigen(companyId, chat, origen);
+
+  await agregarMensaje(chat, 'cliente', contenido);
+  await supabase.from('wa_chats')
+    .update({ no_leido: true, ultimo_ts: new Date().toISOString() })
+    .eq('id', chat.id);
+
+  const callar = razonParaCallar(cfg, chat);
+  if (callar) return { chat_id: chat.id, respuesta: null, motivo: callar };
+
+  const enCurso = pensando.get(chat.id);
+  if (enCurso) {
+    enCurso.llegoOtro = true;
+    return { chat_id: chat.id, respuesta: null, enCola: true,
+             motivo: 'se suma a la respuesta que el asistente ya esta preparando' };
+  }
+  return responderConTurno(cfg, chat, origen);
 }
 
 /* ------------------------------------------------------------------ */
@@ -812,56 +1048,249 @@ router.get('/webhook', (req, res) => {
   res.sendStatus(403);
 });
 
-router.post('/webhook', async (req, res) => {
-  res.sendStatus(200); /* Meta exige un 200 inmediato */
-  try {
-    const companyId = process.env.WHATSAPP_COMPANY_ID;
-    if (!companyId) return console.error('[wa] falta WHATSAPP_COMPANY_ID');
+/**
+ * Firma de Meta (cabecera X-Hub-Signature-256).
+ *
+ * Meta firma cada llamada al webhook con el secreto de la app. Sin revisar
+ * esa firma, cualquiera que conozca esta direccion puede inventar mensajes
+ * entrantes: hacer que el asistente le escriba a numeros que pagamos, gastar
+ * llamadas al modelo y meter texto ajeno a las conversaciones.
+ *
+ * Se activa en DOS PASOS, igual que en Senzo, para no arriesgar la linea:
+ *
+ *   1. Con WHATSAPP_APP_SECRET puesto: se compara y, si no coincide, se
+ *      escribe en el log. El mensaje se procesa igual. Sirve para comprobar
+ *      con trafico real que el secreto quedo bien copiado.
+ *   2. Con WHATSAPP_FIRMA_ESTRICTA=1 ademas: lo que no coincide se rechaza.
+ *
+ * El orden importa: un secreto mal copiado con el modo estricto prendido
+ * rechazaria TODOS los mensajes reales y el asistente quedaria mudo.
+ *
+ * La comparacion es en tiempo constante. La firma se calcula sobre los bytes
+ * exactos que llegaron (rawBody, ver server.js), no sobre el JSON ya leido:
+ * volver a serializarlo cambia espacios y orden, y la firma nunca coincidiria.
+ */
+function firmaCoincide(secreto, cuerpoCrudo, cabecera) {
+  if (!secreto) return false;
+  const recibida = Buffer.from(String(cabecera || ''));
+  const esperada = Buffer.from('sha256=' +
+    crypto.createHmac('sha256', secreto).update(cuerpoCrudo || Buffer.alloc(0)).digest('hex'));
+  return recibida.length === esperada.length && crypto.timingSafeEqual(recibida, esperada);
+}
 
-    const value = req.body?.entry?.[0]?.changes?.[0]?.value;
-    const msg   = value?.messages?.[0];
-    if (!msg) return;
+/* 'sin secreto' | 'observacion' | 'estricta' */
+function modoFirma(env = process.env) {
+  if (!env.WHATSAPP_APP_SECRET) return 'sin secreto';
+  return env.WHATSAPP_FIRMA_ESTRICTA === '1' ? 'estricta' : 'observacion';
+}
 
-    const perfil = value?.contacts?.[0]?.profile?.name || null;
-    let cont = null;
-    if (msg.type === 'text')          cont = { tipo: 'text', texto: (msg.text?.body || '').slice(0, 1500) };
-    else if (msg.type === 'audio')    cont = { tipo: 'audio', mediaId: msg.audio.id, mime: msg.audio.mime_type, texto: '[nota de voz]' };
-    else if (msg.type === 'image')    cont = { tipo: 'image', mediaId: msg.image.id, mime: msg.image.mime_type, texto: msg.image.caption || '[imagen]' };
-    else if (msg.type === 'document') cont = { tipo: 'document', mediaId: msg.document.id, mime: msg.document.mime_type, filename: msg.document.filename, texto: msg.document.caption || '[documento]' };
-    else if (msg.type === 'video')    cont = { tipo: 'video', mediaId: msg.video.id, mime: msg.video.mime_type, texto: msg.video.caption || '[video]' };
-    else return;
+/* Devuelve true si el mensaje se puede procesar. */
+let firmasBuenas = 0;
+function revisarFirma(req, env = process.env) {
+  const modo = modoFirma(env);
+  if (modo === 'sin secreto') return true;
+  if (firmaCoincide(env.WHATSAPP_APP_SECRET, req.rawBody, req.headers['x-hub-signature-256'])) {
+    /* La primera que coincide se anuncia: es la señal de que ya se puede
+       pasar al modo estricto. Las demas no llenan el log. */
+    if (firmasBuenas++ === 0) console.log('[wa webhook] la firma de Meta coincide. Ya se puede activar WHATSAPP_FIRMA_ESTRICTA=1');
+    return true;
+  }
+  console.error('[wa webhook] la firma de Meta NO coincide' +
+    (modo === 'estricta' ? ': mensaje RECHAZADO' : ' (modo observacion: se procesa igual)'));
+  return modo !== 'estricta';
+}
 
-    /* procesarEntrante devuelve un motivo cada vez que decide no contestar.
-       Antes se descartaba y el bot se quedaba mudo sin dejar rastro. */
-    /* Saber que conversaciones nacieron de un anuncio es justo lo que falta
-       para cerrar el circulo con la pauta: hoy se ven las conversaciones
-       iniciadas pero no de cual anuncio salieron. */
-    const origen = origenDe(msg);
-    console.log('[wa] entra', msg.type, 'de', msg.from +
-      (origen
-        ? ` | viene de ${origen.tipo === 'ad' ? 'PAUTA' : 'publicacion'}` +
-          (origen.anuncio ? ` ${origen.anuncio}` : '') +
-          (origen.titular ? ` "${origen.titular}"` : '')
-        : ''));
-    const r = await procesarEntrante(companyId, msg.from, cont, perfil, origen);
-    if (r && r.respuesta) console.log('[wa] respondido ok, chat', r.chat_id);
-    else console.log('[wa] SIN RESPUESTA:', (r && r.motivo) || 'sin motivo');
+/* ------------------------------------------------------------------ */
+/* Estado de entrega de lo que sale de aqui                            */
+/* ------------------------------------------------------------------ */
+/* Traido de Senzo el 15 de diciembre de 2026. Meta acepta un mensaje y
+   despues avisa si lo entrego, si lo leyeron o si no pudo entregarlo. Sin
+   guardar eso la bandeja decia "enviado" y nadie se enteraba de que a la
+   persona nunca le llego. "Leido" solo llega si la persona tiene activas las
+   confirmaciones de lectura. */
+const ORDEN_ESTADO = { sent: 1, delivered: 2, read: 3 };
+const MOTIVO_FALLA = {
+  131026: 'WhatsApp no pudo entregarlo: ese número no tiene WhatsApp o no puede recibir mensajes de empresas.',
+  131049: 'WhatsApp decidió no entregarlo: limita cuántos mensajes promocionales le llegan a cada persona. Se puede intentar otro día.',
+  131050: 'Esta persona pidió no recibir mensajes promocionales por WhatsApp.',
+  131047: 'Pasaron más de 24 horas desde el último mensaje de la persona.',
+  130472: 'WhatsApp no lo entregó: ese número quedó en un grupo de prueba de Meta que no recibe mensajes promocionales.',
+};
 
-    /* Aviso al celular SOLO cuando de verdad hace falta una persona: el
-       asistente pidio ayuda, o no contesto (chat tomado, en silencio, fuera de
-       horario o apagado). Avisar de cada mensaje seria ruido y en dos dias
-       nadie miraria el celular. */
-    if (r && (r.escalado || !r.respuesta)) {
-      const quien = perfil || ('+' + String(msg.from || '').replace(/\D/g, ''));
-      await push.avisar(companyId, {
-        titulo: r.escalado ? `${quien} necesita una persona` : quien,
-        cuerpo: (cont.texto || '').slice(0, 140) || 'Te escribió por WhatsApp',
-        /* Directo a esa conversacion en la bandeja, no a la lista. */
-        url: r.chat_id ? `/bandeja?chat=${r.chat_id}` : '/bandeja',
-      });
+/* Que se le cambia a un mensaje cuando llega un aviso. null si no cambia nada.
+   Los avisos pueden llegar en desorden: un "enviado" que llega despues del
+   "leido" no lo devuelve, y una falla no pisa algo que ya se entrego. */
+function cambioDeEstado(actual, aviso) {
+  const st = String((aviso && aviso.status) || '');
+  if (st === 'failed') {
+    if (actual === 'delivered' || actual === 'read' || actual === 'failed') return null;
+    const cod = Number((aviso.errors && aviso.errors[0] && aviso.errors[0].code) || 0);
+    return {
+      estado: 'failed',
+      falla_codigo: cod || null,
+      falla_motivo: MOTIVO_FALLA[cod] || ('WhatsApp no pudo entregar este mensaje' + (cod ? ` (código ${cod})` : '') + '.'),
+    };
+  }
+  if (!ORDEN_ESTADO[st] || actual === 'failed') return null;
+  return ORDEN_ESTADO[st] > (ORDEN_ESTADO[actual] || 0) ? { estado: st } : null;
+}
+
+let avisoSinColumnas = 0;
+async function anotarEstados(companyId, estados) {
+  for (const s of estados || []) {
+    if (!s || !s.id || typeof s.id !== 'string' || s.id.length > 200) continue;
+    if (s.status !== 'failed' && !ORDEN_ESTADO[s.status]) continue;
+    const { data: m, error } = await supabase
+      .from('wa_mensajes').select('*')
+      .eq('company_id', companyId).eq('wamid', s.id).limit(1).maybeSingle();
+    if (error) {
+      /* La base todavia no tiene la columna. Se dice una vez por hora, no en
+         cada aviso, que llegan tres por mensaje. */
+      if (Date.now() - avisoSinColumnas > 3600000) {
+        avisoSinColumnas = Date.now();
+        console.warn('[wa estado] no se guarda el estado de entrega (falta correr db/whatsapp-entrega.sql?):', error.message);
+      }
+      return;
     }
-  } catch (e) {
-    console.error('[wa webhook]', e.message);
+    if (!m) continue;
+    const cambio = cambioDeEstado(m.estado, s);
+    if (!cambio) continue;
+    await supabase.from('wa_mensajes').update(cambio).eq('id', m.id);
+    if (cambio.estado === 'failed') {
+      console.error(`[wa estado] mensaje no entregado (código ${cambio.falla_codigo || 'sin código'})`);
+      /* Si lo que no llego lo escribio una persona, que se entere: ella cree
+         que el cliente ya lo tiene. */
+      if (m.de === 'humano') {
+        await push.avisar(companyId, {
+          titulo: 'Un mensaje tuyo no le llegó al cliente',
+          cuerpo: cambio.falla_motivo.slice(0, 140),
+          url: `/bandeja?chat=${m.chat_id}`,
+        });
+      }
+    }
+  }
+}
+
+/* Meta entrega "al menos una vez": de vez en cuando repite un mensaje que ya
+   mando. Sin esto el asistente le contestaba dos veces a la misma pregunta. */
+async function yaLlego(companyId, wamid) {
+  if (!wamid || typeof wamid !== 'string') return false;
+  const { data, error } = await supabase
+    .from('wa_mensajes').select('id')
+    .eq('company_id', companyId).eq('wamid', wamid.slice(0, 200)).limit(1).maybeSingle();
+  return !error && Boolean(data);
+}
+
+/* La conversacion que ya tiene esa persona, cuando hoy escribe sin mostrar su
+   celular pero antes escribio mostrandolo. */
+async function telefonoDeUsuario(companyId, bsuid) {
+  const { data, error } = await supabase
+    .from('wa_chats').select('telefono')
+    .eq('company_id', companyId).eq('wa_user_id', bsuid).limit(1).maybeSingle();
+  return (!error && data && data.telefono) || null;
+}
+
+/* Lo que escribio el cliente, en la forma en que se guarda. null si es un
+   tipo que la bandeja no maneja (ubicacion, sticker, contactos). */
+function contenidoDe(msg) {
+  const t = msg && msg.type;
+  if (t === 'text' && msg.text)         return { tipo: 'text', texto: (msg.text.body || '').slice(0, 1500) };
+  if (t === 'audio' && msg.audio)       return { tipo: 'audio', mediaId: msg.audio.id, mime: msg.audio.mime_type, texto: '[nota de voz]' };
+  if (t === 'image' && msg.image)       return { tipo: 'image', mediaId: msg.image.id, mime: msg.image.mime_type, texto: msg.image.caption || '[imagen]' };
+  if (t === 'document' && msg.document) return { tipo: 'document', mediaId: msg.document.id, mime: msg.document.mime_type, filename: msg.document.filename, texto: msg.document.caption || '[documento]' };
+  if (t === 'video' && msg.video)       return { tipo: 'video', mediaId: msg.video.id, mime: msg.video.mime_type, texto: msg.video.caption || '[video]' };
+  /* Respuesta a un boton: de un mensaje nuestro con botones (interactive) o
+     de un mensaje aprobado (button). Para la conversacion es texto. */
+  if (t === 'interactive' && msg.interactive) {
+    const r = msg.interactive.button_reply || msg.interactive.list_reply || {};
+    return r.title ? { tipo: 'text', texto: String(r.title).slice(0, 200) } : null;
+  }
+  if (t === 'button' && msg.button && msg.button.text) return { tipo: 'text', texto: String(msg.button.text).slice(0, 200) };
+  return null;
+}
+
+/* De quien es el mensaje. Si no trae celular se usa el identificador de
+   WhatsApp de la persona. */
+function remitenteDe(value, msg) {
+  const contacto = (value && value.contacts && value.contacts[0]) || {};
+  const bsuid = [msg && msg.from_user_id, contacto.user_id].find(esBSUID) || '';
+  const perfil = String((contacto.profile && (contacto.profile.name || contacto.profile.username)) || '').slice(0, 60) || null;
+  return { from: (msg && msg.from) || '', bsuid, perfil };
+}
+
+async function atenderMensaje(companyId, value, msg) {
+  const cont = contenidoDe(msg);
+  if (!cont) return;
+
+  const { from: celular, bsuid, perfil } = remitenteDe(value, msg);
+  let from = celular;
+  if (!from && bsuid) from = (await telefonoDeUsuario(companyId, bsuid)) || bsuid;
+  /* Sin remitente no hay a quien contestar. Sin esta guarda se creaba una
+     conversacion sin telefono y el asistente le escribia a un destino vacio. */
+  if (!from) return console.error('[wa webhook] mensaje sin remitente, se ignora:', JSON.stringify(msg).slice(0, 300));
+
+  if (await yaLlego(companyId, msg.id)) return console.log('[wa] mensaje repetido por Meta, se ignora');
+  if (msg.id) cont.wamid = msg.id;
+
+  /* procesarEntrante devuelve un motivo cada vez que decide no contestar.
+     Antes se descartaba y el bot se quedaba mudo sin dejar rastro. */
+  /* Saber que conversaciones nacieron de un anuncio es justo lo que falta
+     para cerrar el circulo con la pauta: hoy se ven las conversaciones
+     iniciadas pero no de cual anuncio salieron. */
+  const origen = origenDe(msg);
+  console.log('[wa] entra', msg.type, 'de', from +
+    (origen
+      ? ` | viene de ${origen.tipo === 'ad' ? 'PAUTA' : 'publicacion'}` +
+        (origen.anuncio ? ` ${origen.anuncio}` : '') +
+        (origen.titular ? ` "${origen.titular}"` : '')
+      : ''));
+  const r = await procesarEntrante(companyId, from, cont, perfil, origen, bsuid);
+  if (r && r.respuesta) console.log('[wa] respondido ok, chat', r.chat_id);
+  else console.log('[wa] SIN RESPUESTA:', (r && r.motivo) || 'sin motivo');
+
+  /* Aviso al celular SOLO cuando de verdad hace falta una persona: el
+     asistente pidio ayuda, o no contesto (chat tomado, en silencio, fuera de
+     horario, apagado o con una falla). Avisar de cada mensaje seria ruido y
+     en dos dias nadie miraria el celular. Lo que quedo en cola no avisa: el
+     asistente lo esta contestando junto con el mensaje anterior. */
+  if (r && !r.enCola && (r.escalado || !r.respuesta)) {
+    const quien = perfil || (esBSUID(from) ? 'Un contacto sin número visible' : '+' + normTel(from));
+    const cfg = r.falla ? await leerConfig(companyId) : null;
+    const bot = (cfg && cfg.nombre_bot) || 'El asistente';
+    await push.avisar(companyId, {
+      titulo: r.falla ? `${bot} no pudo responder · ${quien}`
+            : r.escalado ? `${quien} necesita una persona` : quien,
+      cuerpo: r.falla
+        ? (r.falla === 'saldo' ? 'Se acabó el saldo del servicio. Escríbele tú y avísale a Collab.'
+                               : 'Hubo una falla. Escríbele tú desde la bandeja.')
+        : ((cont.texto || '').slice(0, 140) || 'Te escribió por WhatsApp'),
+      /* Directo a esa conversacion en la bandeja, no a la lista. */
+      url: r.chat_id ? `/bandeja?chat=${r.chat_id}` : '/bandeja',
+    });
+  }
+}
+
+router.post('/webhook', async (req, res) => {
+  if (!revisarFirma(req)) return res.sendStatus(401);
+  res.sendStatus(200); /* Meta exige un 200 inmediato */
+  const companyId = process.env.WHATSAPP_COMPANY_ID;
+  if (!companyId) return console.error('[wa] falta WHATSAPP_COMPANY_ID');
+
+  /* Meta puede juntar varios avisos en una sola llamada. Antes solo se leia
+     el primero y lo demas se perdia. */
+  for (const en of (req.body && req.body.entry) || []) {
+    for (const ch of (en && en.changes) || []) {
+      const value = ch && ch.value;
+      if (!value) continue;
+      if (Array.isArray(value.statuses)) {
+        try { await anotarEstados(companyId, value.statuses); }
+        catch (e) { console.error('[wa estado]', e.message); }
+      }
+      for (const msg of (Array.isArray(value.messages) ? value.messages : [])) {
+        try { await atenderMensaje(companyId, value, msg); }
+        catch (e) { console.error('[wa webhook]', e.message); }
+      }
+    }
   }
 });
 
@@ -891,7 +1320,7 @@ router.get('/chats', async (req, res) => {
   if (!chats.length) return res.json({ chats: [] });
 
   const { data: ultimos } = await supabase
-    .from('wa_mensajes').select('chat_id, de, texto, ts')
+    .from('wa_mensajes').select('*')
     .in('chat_id', chats.map(c => c.id))
     .order('ts', { ascending: false }).limit(600);
 
@@ -911,6 +1340,12 @@ router.get('/chats', async (req, res) => {
         /* 'ad' si la conversacion nacio de un anuncio. Quien atiende lo ve en
            la lista y sabe que esa persona ya vio una pieza concreta. */
         origen: c.origen_tipo || null,
+        /* Escribe sin mostrar su celular: no hay numero que mostrar. */
+        sin_numero: esBSUID(c.telefono),
+        /* El asistente intento contestar y no pudo. Hay que escribirle. */
+        fallo: esAvisoDeFallo(u),
+        /* 'failed' si lo ultimo que salio no le llego a la persona. */
+        ultimo_estado: (u.de && u.de !== 'cliente' && u.tipo !== 'nota' && u.estado) || '',
       };
     }),
   });
@@ -924,21 +1359,152 @@ router.get('/chats/:id', async (req, res) => {
 
   if (chat.no_leido) await supabase.from('wa_chats').update({ no_leido: false }).eq('id', chat.id);
 
-  const { data: mensajes } = await supabase
-    .from('wa_mensajes').select('id, de, tipo, texto, media_id, mime, filename, ts')
-    .eq('chat_id', chat.id).order('ts', { ascending: true }).limit(300);
+  /* Los 300 mas recientes, en orden. Antes se pedian los primeros 300 y en
+     una conversacion larga dejaban de verse los mensajes nuevos. */
+  const { data: recientes } = await supabase
+    .from('wa_mensajes').select('*')
+    .eq('chat_id', chat.id).order('ts', { ascending: false }).limit(300);
+  const mensajes = (recientes || []).slice().reverse();
+
+  const ap = aperturaDe();
+  const ya = ap ? aperturaEnviada(mensajes, ap.plantilla) : null;
 
   res.json({
     chat: {
       id: chat.id, telefono: chat.telefono, nombre: chat.nombre || '',
+      sin_numero: esBSUID(chat.telefono),
       tomado: chat.tomado, silencio_hasta: chat.silencio_hasta,
       escalado_hasta: chat.escalado_hasta,
       escalado: Boolean(chat.escalado_hasta && new Date(chat.escalado_hasta) > new Date()),
       origen_tipo: chat.origen_tipo || null,
       origen_titular: chat.origen_titular || null,
+      /* false si ya pasaron 24 horas desde lo ultimo que escribio el cliente:
+         WhatsApp no deja mandarle texto libre. En modo prueba no aplica. */
+      ventana_abierta: modoPrueba() || ventanaAbierta(mensajes),
+      /* El mensaje aprobado para volver a abrir la conversacion, si hay uno. */
+      apertura: ap ? {
+        texto: textoDeApertura(ap, nombreSaludo(chat)),
+        puede: !aperturaBloqueada(ya),
+        enviado: ya ? { ts: ya.ts, estado: ya.estado || '', motivo: ya.falla_motivo || '' } : null,
+      } : null,
     },
-    mensajes: mensajes || [],
+    mensajes: mensajes.map(m => ({
+      id: m.id, de: m.de, tipo: m.tipo, texto: m.texto,
+      media_id: m.media_id, mime: m.mime, filename: m.filename, ts: m.ts,
+      estado: m.estado || '', falla_motivo: m.falla_motivo || '',
+      aprobado: Boolean(m.plantilla),
+    })),
   });
+});
+
+/* ------------------------------------------------------------------ */
+/* Volver a abrir una conversacion despues de 24 horas                 */
+/* ------------------------------------------------------------------ */
+/* Traido de Senzo. Pasadas 24 horas sin que el cliente escriba, WhatsApp
+   solo deja mandar un mensaje aprobado por Meta. Se configura con el nombre
+   del mensaje ya aprobado en WHATSAPP_TPL_SALUDO; sin esa variable esto no
+   hace nada y la bandeja solo explica por que no se puede escribir.
+
+   El mensaje aprobado debe tener UNA variable, {{1}}, que es el nombre de la
+   persona. Sale una sola vez mientras la persona no conteste, y se puede
+   repetir a los 7 dias o si Meta aviso que no lo entrego: insistir con
+   mensajes promocionales le baja la calidad al numero. */
+const REPETIR_APERTURA_MS = 7 * 24 * 3600 * 1000;
+
+function aperturaDe(env = process.env) {
+  const plantilla = String(env.WHATSAPP_TPL_SALUDO || '').trim();
+  if (!/^[a-z0-9_]{1,120}$/.test(plantilla)) return null;
+  return { plantilla, texto: String(env.WHATSAPP_TPL_SALUDO_TEXTO || ''), idioma: env.WHATSAPP_TPL_LANG || 'es_CO' };
+}
+
+/* Lo que de verdad le llega al cliente, para mostrarlo en la bandeja (Meta no
+   lo devuelve al enviar). */
+function textoDeApertura(ap, nombre) {
+  return ap.texto ? ap.texto.split('{{1}}').join(nombre) : `(mensaje aprobado "${ap.plantilla}")`;
+}
+
+function ventanaAbierta(mensajes, ahora = Date.now()) {
+  const ult = [...(mensajes || [])].reverse().find(m => m.de === 'cliente');
+  return Boolean(ult) && dentroDeVentana(ult.ts, ahora);
+}
+
+/* Nombre para el saludo ("Hola {{1}}, ..."): el primer nombre si parece un
+   nombre de verdad. Si no, "de nuevo", que tambien lee bien. */
+function nombreSaludo(chat) {
+  const p = String((chat && chat.nombre) || '').trim().split(/\s+/)[0] || '';
+  if (/^\p{L}{2,20}$/u.test(p)) return p === p.toUpperCase() ? p[0] + p.slice(1).toLowerCase() : p;
+  return 'de nuevo';
+}
+
+/* El ultimo envio de ese mensaje aprobado desde que la persona escribio por
+   ultima vez. */
+function aperturaEnviada(mensajes, plantilla) {
+  const ms = mensajes || [];
+  const ult = ms.map(m => m.de).lastIndexOf('cliente');
+  return ms.slice(ult + 1).reverse().find(m => m.plantilla === plantilla) || null;
+}
+const aperturaBloqueada = (m, ahora = Date.now()) =>
+  Boolean(m) && m.estado !== 'failed' && ahora - new Date(m.ts).getTime() < REPETIR_APERTURA_MS;
+
+/* Meta exige el codigo de idioma EXACTO con que se aprobo, asi que se prueban
+   los de español hasta que uno pase y el que funcione queda en el log. */
+async function enviarPlantilla(telefono, ap, nombre) {
+  if (modoPrueba()) return { ok: true, simulado: true };
+  const candidatos = [...new Set([ap.idioma, 'es_CO', 'es', 'es_ES', 'es_MX'])];
+  let r = null, cuerpo = '';
+  for (const code of candidatos) {
+    r = await fetch(`${GRAPH}/${process.env.WHATSAPP_PHONE_ID}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp', ...destinoWA(telefono), type: 'template',
+        template: { name: ap.plantilla, language: { code },
+                    components: [{ type: 'body', parameters: [{ type: 'text', text: String(nombre) }] }] },
+      }),
+    });
+    if (r.ok) {
+      if (code !== ap.idioma) console.log(`[wa aprobado] "${ap.plantilla}" existe en "${code}": conviene poner WHATSAPP_TPL_LANG=${code}`);
+      return { ok: true, wamid: await wamidDe(r) };
+    }
+    cuerpo = await r.text().catch(() => '');
+    if (!/132001/.test(cuerpo)) break;   /* el error no es de idioma: no tiene sentido seguir probando */
+  }
+  console.error(`[wa aprobado] "${ap.plantilla}" fallo:`, r && r.status, cuerpo.slice(0, 400));
+  const cod = (cuerpo.match(/"code":\s*(\d+)/) || [])[1];
+  return { ok: false, error: `WhatsApp no dejó enviar el mensaje${cod ? ' (código ' + cod + ')' : ''}. Intenta de nuevo en un rato.` };
+}
+
+router.post('/chats/:id/iniciar', async (req, res) => {
+  const ap = aperturaDe();
+  if (!ap) return res.status(503).json({ error: 'Todavía no hay un mensaje aprobado por Meta para volver a abrir conversaciones.' });
+
+  const { data: chat } = await supabase
+    .from('wa_chats').select('*')
+    .eq('company_id', req.companyId).eq('id', req.params.id).maybeSingle();
+  if (!chat) return res.status(404).json({ error: 'Esa conversación no existe' });
+
+  const { data: recientes } = await supabase
+    .from('wa_mensajes').select('*')
+    .eq('chat_id', chat.id).order('ts', { ascending: false }).limit(300);
+  const mensajes = (recientes || []).slice().reverse();
+  if (aperturaBloqueada(aperturaEnviada(mensajes, ap.plantilla))) {
+    return res.status(409).json({ error: 'Ese mensaje ya se le envió y todavía no ha contestado. Se puede repetir pasados 7 días.' });
+  }
+
+  const nombre = nombreSaludo(chat);
+  const env = await enviarPlantilla(chat.telefono, ap, nombre);
+  if (!env.ok) return res.status(400).json({ error: env.error });
+
+  await agregarMensaje(chat, 'humano', { texto: textoDeApertura(ap, nombre), wamid: env.wamid, plantilla: ap.plantilla }, req.userId);
+  /* Quien vuelve a abrir la conversacion es quien la atiende cuando la
+     persona conteste, igual que en Senzo. Si prefiere que conteste el
+     asistente, apaga "Atender yo". */
+  await supabase.from('wa_chats')
+    .update({ tomado: true, tomado_por: req.userId, silencio_hasta: null, escalado_hasta: null,
+              no_leido: false, ultimo_ts: new Date().toISOString() })
+    .eq('id', chat.id);
+  olvidarFallo(chat.id);
+  res.json({ ok: true, simulado: Boolean(env.simulado) });
 });
 
 router.post('/chats/:id/enviar', async (req, res) => {
@@ -953,7 +1519,8 @@ router.post('/chats/:id/enviar', async (req, res) => {
   const env = await enviarWhatsApp(chat.telefono, texto);
   if (!env.ok) return res.status(400).json({ error: env.error });
 
-  await agregarMensaje(chat, 'humano', texto, req.userId);
+  await agregarMensaje(chat, 'humano', { texto, wamid: env.wamid }, req.userId);
+  olvidarFallo(chat.id);   /* ya contesto una persona: no hay nada que reintentar */
 
   /* Si una persona escribe, el bot se calla un rato en esa conversacion.
      Y si el chat venia escalado, ya llego quien tenia que llegar: se limpia
@@ -1022,8 +1589,13 @@ router.get('/media/:mediaId', async (req, res) => {
  * que acepta WhatsApp, que en base64 pesan unos 21.
  */
 router.post('/chats/:id/enviar-media', async (req, res) => {
-  const { filename, mime, dataB64, caption } = req.body || {};
-  if (!dataB64 || !mime) return res.status(400).json({ error: 'Falta el archivo' });
+  const { filename, dataB64, caption } = req.body || {};
+  if (!dataB64) return res.status(400).json({ error: 'Falta el archivo' });
+  /* El tipo se deduce de la extension cuando el computador no lo dice (pasa
+     con Excel sin Office instalado). Lo que WhatsApp no recibe se rechaza
+     aqui, con un mensaje que se entienda. */
+  const mime = media.mimeArchivo(req.body.mime, filename);
+  if (!mime) return res.status(400).json({ error: 'WhatsApp no recibe ese tipo de archivo. Sirven fotos, videos, PDF, Excel, Word y PowerPoint.' });
 
   const { data: chat } = await supabase
     .from('wa_chats').select('*')
@@ -1050,7 +1622,9 @@ router.post('/chats/:id/enviar-media', async (req, res) => {
     mediaId: subida.mediaId,
     mime,
     filename: filename || null,
+    wamid: env.wamid,
   }, req.userId);
+  olvidarFallo(chat.id);
 
   /* Mismo trato que un mensaje de texto: si escribio una persona, el asistente
      se calla un rato y la peticion de ayuda queda atendida. */
@@ -1079,28 +1653,36 @@ router.post('/chats/:id/tomar', async (req, res) => {
   }).eq('id', chat.id);
 
   res.json({ ok: true, tomado });
+  if (tomado) olvidarFallo(chat.id);
 
   /* El fix del limbo, heredado de Senzo: si la persona devuelve el chat al
      asistente y el cliente quedo esperando respuesta, el asistente contesta ya. */
   if (!tomado) {
     try {
-      const hist = await historialDe(chat.id);
+      const hist = (await historialDe(chat.id)).filter(m => !esAvisoDeFallo(m));
       const ult  = hist[hist.length - 1];
-      if (ult && ult.de === 'cliente') {
+      /* Solo si lo que quedo sin responder es de las ultimas 24 horas. En
+         Senzo, devolverle al asistente un chat viejo lo puso a contestar el
+         4 de diciembre un mensaje del 12 de noviembre: WhatsApp lo rechaza por
+         estar fuera de la ventana, y encima se contesta algo que ya no viene
+         al caso. Y si el asistente ya esta respondiendo, no se le suma otra. */
+      if (ult && ult.de === 'cliente' && dentroDeVentana(ult.ts) && !pensando.has(chat.id)) {
         const cfg = await leerConfig(req.companyId);
         if (cfg.activo) {
           const salida = await correrAsistente(cfg, hist);
-          if (salida.texto) {
-            const esPrimero = !hist.some(m => m.de === 'bot');
+          /* La persona devolvio el chat, pero pudo volver a tomarlo mientras
+             el asistente pensaba. Misma relectura que en procesarEntrante. */
+          if (salida.texto && !(await alguienTomoElChat(chat.id))) {
+            const esPrimero = !hist.some(m => m.de === 'bot' && m.tipo !== 'nota');
             const texto = aFormatoWhatsApp(conAvisoLegal(esPrimero, salida.texto, cfg));
             const env = await enviarWhatsApp(chat.telefono, texto);
             if (env.ok) {
-              await agregarMensaje({ id: chat.id, company_id: chat.company_id }, 'bot', texto);
+              await agregarMensaje({ id: chat.id, company_id: chat.company_id }, 'bot', { texto, wamid: env.wamid });
               for (const p of (salida.productos || []).slice(0, 3)) {
                 if (!p.imagen) continue;
                 const pie = pieDeFoto(p);
                 const e = await enviarImagen(chat.telefono, p.imagen, pie);
-                if (e.ok) await agregarMensaje({ id: chat.id, company_id: chat.company_id }, 'bot', { tipo: 'image', texto: pie });
+                if (e.ok) await agregarMensaje({ id: chat.id, company_id: chat.company_id }, 'bot', { tipo: 'image', texto: pie, wamid: e.wamid });
               }
               await supabase.from('wa_chats')
                 .update({ ultimo_ts: new Date().toISOString() }).eq('id', chat.id);
@@ -1181,5 +1763,11 @@ module.exports.procesarEntrante = procesarEntrante;
 /* Expuesto solo para pruebas de la logica pura, sin base de datos. */
 module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, razonParaCallar,
                          origenDe, textoDeOrigen, idDeAnuncio, pieDeFoto, aFormatoWhatsApp,
+                         firmaCoincide, modoFirma, revisarFirma, personaEntro,
+                         llaveChat, dentroDeVentana, cambioDeEstado, contenidoDe, remitenteDe,
+                         causaDeFallo, textoDeFallo, esAvisoDeFallo,
+                         aperturaDe, textoDeApertura, ventanaAbierta, nombreSaludo,
+                         aperturaEnviada, aperturaBloqueada, anotarEstados, atenderMensaje,
+                         pensando, fallos, conLoPendienteAlFinal,
                          conTildes, tallaDelMensaje,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };

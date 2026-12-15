@@ -29,7 +29,15 @@ app.use(cors({
   },
   credentials: true,
 }));
-app.use(express.json({ limit: '30mb' }));
+app.use(express.json({
+  limit: '30mb',
+  /* Para validar la firma de Meta hacen falta los bytes exactos que llegaron.
+     Se guardan SOLO para el webhook de WhatsApp: guardarlos en todas las
+     rutas duplicaria en memoria cada foto o video que sube la bandeja. */
+  verify: (req, _res, buf) => {
+    if (req.originalUrl && req.originalUrl.split('?')[0] === '/api/whatsapp/webhook') req.rawBody = buf;
+  },
+}));
 app.use(express.static('public'));
 
 /* La bandeja de WhatsApp vive sola en /bandeja, fuera del Cerebro: es lo que
@@ -101,5 +109,12 @@ function programarPauta() {
 
 app.listen(PORT, () => {
   console.log('\n  ✓ Collab Cerebro API corriendo en http://localhost:' + PORT + '\n');
+  /* Que se note en cada arranque en que estado esta la proteccion del webhook. */
+  const { modoFirma } = require('./routes/whatsapp')._test;
+  const firma = modoFirma();
+  console.log('  · firma del webhook de WhatsApp: ' + (
+    firma === 'estricta'    ? 'ESTRICTA, lo que no venga firmado por Meta se rechaza' :
+    firma === 'observacion' ? 'en observacion, se compara y se registra pero no se rechaza' :
+                              'SIN VALIDAR (falta WHATSAPP_APP_SECRET)'));
   programarPauta();
 });

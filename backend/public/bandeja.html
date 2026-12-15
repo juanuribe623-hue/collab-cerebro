@@ -102,6 +102,7 @@
   .marca.mia{background:#FCEFE7;color:var(--terra)}
   .marca.ayuda{background:var(--rojo);color:#fff}
   .marca.pauta{background:var(--pale);color:var(--navy)}
+  .marca.falla{background:#FBE9E6;color:var(--rojo)}
   .vacio{padding:40px 24px;text-align:center;color:var(--gray);font-size:14px}
 
   /* ---------- hilo ---------- */
@@ -145,6 +146,19 @@
   .clip{background:var(--bg);color:var(--gray)}
   .mandar{background:var(--navy);color:#fff}
   .redactar button:disabled{opacity:.45}
+  /* mensaje que espera unos segundos antes de salir */
+  .pendiente{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#FFF8E6;border-top:1px solid #F0DFB0;flex-shrink:0}
+  .pendiente .p-texto{flex:1;min-width:0;font-size:13.5px;color:var(--slate);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pendiente .p-seg{font-size:12px;color:var(--gray);flex-shrink:0;font-variant-numeric:tabular-nums}
+  .pendiente button{flex-shrink:0;border:1px solid var(--terra);background:#fff;color:var(--terra);font-weight:700;
+                    font-size:13.5px;border-radius:18px;padding:8px 14px;min-height:38px}
+  /* estado de entrega de lo que sale */
+  .no-llego{align-self:flex-end;max-width:82%;font-size:12px;color:var(--rojo);background:#FBE9E6;border-radius:9px;padding:5px 9px;margin-top:-3px}
+  /* pasaron 24 horas: WhatsApp no deja escribir */
+  .ventana{display:flex;align-items:center;gap:10px;padding:9px 12px;background:#FFF8E6;border-top:1px solid #F0DFB0;flex-shrink:0;font-size:13px;color:var(--slate)}
+  .ventana span{flex:1;min-width:0}
+  .ventana button{flex-shrink:0;border:none;background:var(--navy);color:#fff;font-weight:700;font-size:13.5px;border-radius:18px;padding:9px 14px;min-height:38px}
+  .ventana button:disabled{opacity:.45}
   .hilo-vacio{flex:1;display:none;align-items:center;justify-content:center;color:var(--gray);font-size:14px;padding:24px;text-align:center}
 
   .toast{position:fixed;left:50%;bottom:calc(84px + var(--abajo));transform:translateX(-50%) translateY(20px);
@@ -210,9 +224,18 @@
     </div>
     <div class="aviso oculto" id="hiloAviso"></div>
     <div class="msgs" id="msgs"></div>
+    <div class="ventana oculto" id="ventana">
+      <span id="ventanaTexto"></span>
+      <button class="oculto" id="abrirBtn">Enviar saludo</button>
+    </div>
+    <div class="pendiente oculto" id="pendiente">
+      <span class="p-texto" id="pendTexto"></span>
+      <span class="p-seg" id="pendSeg"></span>
+      <button id="corregirBtn">Corregir</button>
+    </div>
     <div class="redactar">
-      <input type="file" id="archivo" class="oculto" accept="image/*,video/*,application/pdf">
-      <button class="clip" id="clipBtn" aria-label="Enviar foto, video o PDF">&#128206;</button>
+      <input type="file" id="archivo" class="oculto" accept="image/*,video/*,application/pdf,.pdf,.xlsx,.xls,.docx,.doc,.pptx,.ppt">
+      <button class="clip" id="clipBtn" aria-label="Enviar foto, video, PDF, Excel, Word o PowerPoint">&#128206;</button>
       <textarea id="texto" rows="1" placeholder="Escribe un mensaje" enterkeyhint="enter"></textarea>
       <button class="mandar" id="mandarBtn" aria-label="Enviar">&#10148;</button>
     </div>
@@ -239,10 +262,21 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
    puede venir de la barra de direcciones (?chat=...). */
 const esId = s => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
 
+/* Quien escribe sin mostrar su celular no tiene numero que mostrar. */
+const telDe    = c => c.sin_numero ? 'Sin número visible' : '+' + c.telefono;
+const nombreDe = c => c.nombre || (c.sin_numero ? 'Contacto sin número visible' : '+' + c.telefono);
+/* Necesita a una persona: el asistente pidio ayuda o intento y no pudo. */
+const pide = c => Boolean((c.escalado || c.fallo) && !c.tomado);
+const ESTADOS = { sent:'Enviado', delivered:'Entregado', read:'Leído', failed:'No entregado' };
+
 let toastT;
 function toast(m){ const el=$('toast'); el.textContent=m; el.classList.add('ver'); clearTimeout(toastT); toastT=setTimeout(()=>el.classList.remove('ver'),3200); }
 
-async function getToken(){ const { data } = await sb.auth.getSession(); return data.session?.access_token || null; }
+/* Se guarda la ultima sesion vista. Hace falta para el envio de ultimo
+   momento, cuando la persona cierra la aplicacion con un mensaje en espera:
+   ahi no hay tiempo de preguntarle la sesion a Supabase. */
+let TOKEN = null;
+async function getToken(){ const { data } = await sb.auth.getSession(); TOKEN = data.session?.access_token || null; return TOKEN; }
 
 async function api(path, opts={}){
   const token = await getToken();
@@ -314,6 +348,7 @@ $('loginForm').addEventListener('submit', async (e)=>{
 
 $('salirBtn').addEventListener('click', async ()=>{
   if(!confirm('¿Cerrar sesión en este dispositivo?')) return;
+  await soltarPendiente();
   await sb.auth.signOut();
   location.href = '/bandeja';
 });
@@ -351,7 +386,7 @@ async function cargarLista(){
 
 function pintarLista(){
   const term = $('buscar').value.toLowerCase().trim();
-  const piden = CHATS.filter(c=>c.escalado && !c.tomado).length;
+  const piden = CHATS.filter(pide).length;
   const sinLeer = CHATS.filter(c=>c.no_leido).length;
 
   const chipAyuda = document.querySelector('[data-filtro="ayuda"]');
@@ -362,7 +397,7 @@ function pintarLista(){
   document.title = (piden || sinLeer) ? `(${piden || sinLeer}) Bandeja · Casa Precis` : 'Bandeja · Casa Precis';
 
   let ver = CHATS.filter(c=>{
-    if(FILTRO==='ayuda'   && !(c.escalado && !c.tomado)) return false;
+    if(FILTRO==='ayuda'   && !pide(c)) return false;
     if(FILTRO==='sinleer' && !c.no_leido) return false;
     if(FILTRO==='mias'    && !c.tomado) return false;
     if(!term) return true;
@@ -370,7 +405,7 @@ function pintarLista(){
   });
   /* Quien pidio ayuda va arriba. Lo demas conserva el orden del servidor,
      que ya viene del mas reciente al mas viejo. */
-  ver = ver.slice().sort((a,b)=> (b.escalado && !b.tomado ? 1 : 0) - (a.escalado && !a.tomado ? 1 : 0));
+  ver = ver.slice().sort((a,b)=> (pide(b) ? 1 : 0) - (pide(a) ? 1 : 0));
 
   const lista = $('lista');
   let html;
@@ -378,16 +413,18 @@ function pintarLista(){
     html = `<div class="vacio">${CHATS.length ? 'No hay conversaciones con ese filtro.' : 'Todavía no hay conversaciones.'}</div>`;
   }
   else html = ver.map(c=>{
-    const nombre = c.nombre || ('+' + c.telefono);
-    const quien = c.ultimo_de==='bot' ? NOMBRES.bot+': ' : (c.ultimo_de==='humano' ? 'Tú: ' : '');
+    const nombre = nombreDe(c);
+    const quien = c.fallo ? '' : (c.ultimo_de==='bot' ? NOMBRES.bot+': ' : (c.ultimo_de==='humano' ? 'Tú: ' : ''));
     const marcas = [
+      (c.fallo && !c.tomado) ? `<span class="marca ayuda">${esc(NOMBRES.bot)} no pudo responder</span>` : '',
       (c.escalado && !c.tomado) ? '<span class="marca ayuda">Pide ayuda</span>' : '',
+      c.ultimo_estado==='failed' ? '<span class="marca falla">El último mensaje no le llegó</span>' : '',
       c.tomado ? '<span class="marca mia">La atiendes tú</span>' : '',
       c.origen==='ad' ? '<span class="marca pauta">Llegó por un anuncio</span>' : '',
     ].join('');
     return `<button class="item${c.no_leido?' sin-leer':''}${String(c.id)===String(ACTIVO)?' activo':''}" data-id="${esc(c.id)}">
       <div class="item-1"><span class="item-nombre">${esc(nombre)}</span><span class="item-hora">${esc(cuando(c.ts))}</span></div>
-      <div class="item-2"><span class="item-prev">${esc(quien + (c.ultimo||''))}</span>${c.no_leido?'<span class="punto"></span>':''}</div>
+      <div class="item-2"><span class="item-prev">${esc(quien + (c.ultimo||'').replace(/^\[|\]$/g,''))}</span>${c.no_leido?'<span class="punto"></span>':''}</div>
       ${marcas ? `<div class="marcas">${marcas}</div>` : ''}
     </button>`;
   }).join('');
@@ -414,12 +451,14 @@ $('chips').addEventListener('click', e=>{
 
 /* ---------- hilo ---------- */
 async function abrirChat(id, empujar){
+  if(PEND && PEND.chat !== id) soltarPendiente();   // lo que esperaba en el otro chat sale ya
   ACTIVO = id; firmaHilo = '';
   document.body.classList.add('en-chat');
   const c = CHATS.find(x=>String(x.id)===String(id));
-  $('hiloNombre').textContent = c ? (c.nombre || '+'+c.telefono) : '';
-  $('hiloTel').textContent = c && c.nombre ? '+'+c.telefono : '';
+  $('hiloNombre').textContent = c ? nombreDe(c) : '';
+  $('hiloTel').textContent = c && c.nombre ? telDe(c) : '';
   $('hiloAviso').classList.add('oculto');
+  pintarVentana(null);
   $('msgs').innerHTML = '<div class="vacio">Cargando...</div>';
   $('texto').value = ''; ajustarAlto();
   /* Entrada en el historial: asi el boton de atras del celular vuelve a la
@@ -431,6 +470,7 @@ async function abrirChat(id, empujar){
 }
 
 function volverALista(){
+  soltarPendiente();
   ACTIVO = null; firmaHilo = '';
   document.body.classList.remove('en-chat');
   pintarLista();
@@ -457,14 +497,19 @@ async function cargarHilo(primera){
   if(pedido !== ACTIVO) return;   // mientras llegaba la respuesta se abrio otro chat
 
   const chat = r.chat || {}, msgs = r.mensajes || [];
-  $('hiloNombre').textContent = chat.nombre || ('+'+chat.telefono);
-  $('hiloTel').textContent = chat.nombre ? '+'+chat.telefono : '';
+  $('hiloNombre').textContent = nombreDe(chat);
+  $('hiloTel').textContent = chat.nombre ? telDe(chat) : '';
   $('tomarChk').checked = Boolean(chat.tomado);
+  pintarVentana(chat);
 
   const aviso = $('hiloAviso');
+  const ultimo = msgs[msgs.length-1];
   if(chat.tomado){
     aviso.className = 'aviso silencio';
     aviso.textContent = `${NOMBRES.bot} está en silencio en esta conversación. La atiendes tú.`;
+  }else if(ultimo && ultimo.tipo==='nota' && /no pudo responder/.test(ultimo.texto||'')){
+    aviso.className = 'aviso ayuda';
+    aviso.textContent = `${NOMBRES.bot} no pudo responder. Escríbele tú; mientras tanto lo sigue intentando cada dos minutos.`;
   }else if(chat.escalado){
     aviso.className = 'aviso ayuda';
     aviso.textContent = `${NOMBRES.bot} pidió ayuda y está esperando. Si nadie responde, retoma a las ${hhmm(new Date(chat.escalado_hasta))}`;
@@ -480,7 +525,10 @@ async function cargarHilo(primera){
 
   /* Solo se repinta si llego algo. La firma es barata: cuantos mensajes hay y
      cual es el ultimo. */
-  const firma = msgs.length + ':' + (msgs.length ? msgs[msgs.length-1].id : '');
+  /* Los estados de entrega de lo ultimo tambien cuentan: un "entregado" que
+     pasa a "leido" no agrega mensajes pero si cambia lo que se ve. */
+  const firma = msgs.length + ':' + (msgs.length ? msgs[msgs.length-1].id : '') + ':' +
+                msgs.slice(-25).map(m=>(m.estado||'-')[0]).join('');
   if(firma === firmaHilo) return;
   const caja = $('msgs');
   const pegadoAbajo = primera || !firmaHilo || (caja.scrollHeight - caja.scrollTop - caja.clientHeight < 90);
@@ -516,7 +564,12 @@ function pintarMensajes(msgs){
     }
     const pie = RELLENOS.includes((m.texto||'').trim()) ? '' : (m.texto||'');
     const texto = (media && !pie) ? '' : `<div class="texto">${esc(pie)}</div>`;
-    html += `<div class="fila ${de==='cliente'?'entra':'sale'}"><div class="burbuja ${de}">${etiqueta}${media}${texto}<div class="hora">${esc(hhmm(d))}</div></div></div>`;
+    /* Si salio, si le llego o si lo leyo. "Leído" solo aparece cuando la
+       persona tiene activas las confirmaciones de lectura en su WhatsApp. */
+    const estado = (de!=='cliente' && ESTADOS[m.estado]) ? ' · ' + ESTADOS[m.estado] : '';
+    const aprobado = m.aprobado ? ' · mensaje aprobado' : '';
+    html += `<div class="fila ${de==='cliente'?'entra':'sale'}"><div class="burbuja ${de}">${etiqueta}${media}${texto}<div class="hora">${esc(hhmm(d) + aprobado + estado)}</div></div></div>`;
+    if(de!=='cliente' && m.estado==='failed') html += `<div class="no-llego">${esc(m.falla_motivo || 'WhatsApp no pudo entregar este mensaje.')}</div>`;
   }
   caja.innerHTML = html;
   cargarMedia();
@@ -554,6 +607,47 @@ function cargarMedia(){
   });
 }
 
+/* PASARON 24 HORAS.
+   WhatsApp solo deja escribirle texto libre a alguien que escribio en las
+   ultimas 24 horas. Antes la persona escribia, tocaba enviar y recien ahi se
+   enteraba con un error. Ahora la caja se apaga y dice por que. Si hay un
+   mensaje aprobado por Meta para volver a abrir la conversacion, aparece el
+   boton para mandarlo. */
+let VENTANA_OK = true, APERTURA = null;
+function pintarVentana(chat){
+  const caja = $('ventana'), btn = $('abrirBtn');
+  VENTANA_OK = !chat || chat.ventana_abierta !== false;
+  APERTURA = (chat && chat.apertura) || null;
+  texto.disabled = !VENTANA_OK; $('mandarBtn').disabled = !VENTANA_OK; $('clipBtn').disabled = !VENTANA_OK;
+  texto.placeholder = VENTANA_OK ? 'Escribe un mensaje' : 'No se puede escribir todavía';
+  if(VENTANA_OK){ caja.classList.add('oculto'); return; }
+  let t = 'Pasaron más de 24 horas desde su último mensaje. WhatsApp solo deja escribirle cuando vuelva a escribir.';
+  btn.classList.add('oculto');
+  if(APERTURA){
+    const e = APERTURA.enviado;
+    if(APERTURA.puede){
+      t = e && e.estado==='failed'
+        ? 'El saludo no le llegó' + (e.motivo ? ': ' + e.motivo : '.') + ' Puedes volver a intentarlo.'
+        : 'Pasaron más de 24 horas desde su último mensaje. Para volver a escribirle, mándale el saludo aprobado.';
+      btn.classList.remove('oculto'); btn.disabled = false;
+    }else if(e){
+      t = 'Ya se le envió el saludo el ' + nombreDia(new Date(e.ts)).toLowerCase() + ' y no ha contestado. Se puede repetir a los 7 días.';
+    }
+  }
+  $('ventanaTexto').textContent = t;
+  caja.classList.remove('oculto');
+}
+$('abrirBtn').addEventListener('click', async ()=>{
+  if(!ACTIVO || !APERTURA) return;
+  if(!confirm('Se le va a enviar este mensaje:\n\n' + APERTURA.texto + '\n\n¿Lo envío?')) return;
+  const btn = $('abrirBtn'); btn.disabled = true;
+  try{
+    await api('/api/whatsapp/chats/'+ACTIVO+'/iniciar', {method:'POST', body:{}});
+    toast('Saludo enviado. Cuando conteste, le puedes escribir normal.');
+    firmaHilo = ''; await cargarHilo(true); cargarLista();
+  }catch(e){ toast('No se envió: ' + e.message); btn.disabled = false; }
+});
+
 function alFinal(){ const c=$('msgs'); c.scrollTop = c.scrollHeight; const b=c.querySelector('.nuevos'); if(b) b.remove(); }
 function mostrarNuevos(){
   const c = $('msgs'); if(c.querySelector('.nuevos')) return;
@@ -572,26 +666,94 @@ texto.addEventListener('keydown', e=>{
   if(e.key==='Enter' && !e.shiftKey && !esTactil && !e.isComposing){ e.preventDefault(); enviar(); }
 });
 
-let enviando = false;
-async function enviar(){
+/* SEIS SEGUNDOS PARA CORREGIR.
+   WhatsApp no deja editar por la API un mensaje que ya salio. Entonces el
+   texto no sale de una: espera unos segundos con un boton "Corregir". Si la
+   persona lo toca, el texto vuelve a la caja y lo arregla. Si no hace nada,
+   sale solo.
+
+   Sale de inmediato, sin esperar, cuando la persona cambia de conversacion,
+   vuelve a la lista, manda otro mensaje, adjunta un archivo o deja la
+   aplicacion. Un mensaje nunca se queda sin salir por cerrar la pantalla. */
+const ESPERA_ENVIO = 6;
+let PEND = null, relojPend = null;
+/* Los envios van en fila, uno detras del otro, para que dos mensajes
+   seguidos no puedan llegarle al cliente en desorden. */
+let colaEnvio = Promise.resolve();
+
+function enviar(){
   const t = texto.value.trim();
-  if(!t || !ACTIVO || enviando) return;
-  enviando = true; $('mandarBtn').disabled = true;
-  try{
-    await api('/api/whatsapp/chats/'+ACTIVO+'/enviar', {method:'POST', body:{texto:t}});
-    texto.value = ''; ajustarAlto();
-    await cargarHilo(true);
-  }catch(e){
-    /* El texto NO se borra si fallo: que la persona no tenga que reescribirlo. */
-    toast('No se envió: '+e.message);
-  }
-  enviando = false; $('mandarBtn').disabled = false;
+  if(!t || !ACTIVO || !VENTANA_OK) return;
+  soltarPendiente();                      // si habia uno esperando, sale primero
+  PEND = { chat: ACTIVO, texto: t, hasta: Date.now() + ESPERA_ENVIO * 1000 };
+  PEND.timer = setTimeout(()=>soltarPendiente(), ESPERA_ENVIO * 1000);
+  texto.value = ''; ajustarAlto();
   if(!esTactil) texto.focus();
+  pintarPendiente();
+}
+
+function pintarPendiente(){
+  clearInterval(relojPend);
+  const caja = $('pendiente');
+  if(!PEND){ caja.classList.add('oculto'); return; }
+  /* El texto y el boton se ponen una sola vez; despues solo cambia el
+     contador. Repintar el boton cada medio segundo se comeria el toque. */
+  $('pendTexto').textContent = PEND.texto;
+  const cuenta = ()=>{ if(PEND) $('pendSeg').textContent = 'sale en ' + Math.max(0, Math.ceil((PEND.hasta - Date.now()) / 1000)) + ' s'; };
+  caja.classList.remove('oculto'); cuenta(); relojPend = setInterval(cuenta, 500);
+}
+
+function corregirPendiente(){
+  if(!PEND) return;
+  clearTimeout(PEND.timer);
+  const p = PEND; PEND = null; pintarPendiente();
+  /* Vuelve a la caja. Si mientras tanto ya habia empezado a escribir otra
+     cosa, no se pierde: queda despues. */
+  texto.value = p.texto + (texto.value ? ' ' + texto.value : '');
+  ajustarAlto(); texto.focus();
+}
+$('corregirBtn').addEventListener('click', corregirPendiente);
+
+function soltarPendiente(urgente){
+  if(!PEND) return colaEnvio;
+  clearTimeout(PEND.timer);
+  const p = PEND; PEND = null; pintarPendiente();
+  colaEnvio = colaEnvio.then(()=> mandar(p, urgente));
+  return colaEnvio;
+}
+
+async function mandar(p, urgente){
+  try{
+    if(urgente && TOKEN){
+      /* La persona esta saliendo de la aplicacion. keepalive le pide al
+         navegador que termine este envio aunque la pagina se cierre. */
+      const r = await fetch(CONFIG.API_BASE + '/api/whatsapp/chats/' + p.chat + '/enviar', {
+        method:'POST', keepalive:true,
+        headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + TOKEN },
+        body: JSON.stringify({ texto: p.texto }),
+      });
+      if(!r.ok){ const e = await r.json().catch(()=>({})); throw new Error(e.error || ('Error ' + r.status)); }
+    }else{
+      await api('/api/whatsapp/chats/' + p.chat + '/enviar', {method:'POST', body:{texto:p.texto}});
+    }
+    if(ACTIVO === p.chat) await cargarHilo(true);
+    cargarLista();
+  }catch(e){
+    /* El texto NO se pierde si fallo: vuelve a la caja si sigue en ese chat
+       y la caja esta libre. Si no, al menos se le dice cual fue. */
+    if(ACTIVO === p.chat && !texto.value.trim()){
+      texto.value = p.texto; ajustarAlto();
+      toast('No se envió: ' + e.message);
+    }else{
+      toast('No se envió "' + p.texto.slice(0, 40) + (p.texto.length > 40 ? '...' : '') + '": ' + e.message);
+    }
+  }
 }
 /* mousedown/touchstart no le quitan el foco a la caja: asi el teclado del
    celular no se cierra y se abre con cada mensaje. */
 $('mandarBtn').addEventListener('pointerdown', e=>e.preventDefault());
 $('mandarBtn').addEventListener('click', enviar);
+window.addEventListener('pagehide', ()=> soltarPendiente(true));
 
 $('clipBtn').addEventListener('click', ()=> $('archivo').click());
 $('archivo').addEventListener('change', async (ev)=>{
@@ -602,6 +764,7 @@ $('archivo').addEventListener('change', async (ev)=>{
      gastar los datos del celular. */
   if(file.size > 16 * 1024 * 1024){ toast('El archivo pesa más de 16 MB y WhatsApp no lo recibe.'); return; }
   const clip = $('clipBtn'); clip.disabled = true; clip.innerHTML = '&#8987;';
+  await soltarPendiente();   // el texto que esperaba sale antes que el archivo
   try{
     const dataB64 = await new Promise((ok, mal)=>{
       const fr = new FileReader();
@@ -616,7 +779,7 @@ $('archivo').addEventListener('change', async (ev)=>{
     texto.value = ''; ajustarAlto();
     await cargarHilo(true);
   }catch(e){ toast('No se envió el archivo: '+e.message); }
-  clip.disabled = false; clip.innerHTML = '&#128206;';
+  clip.disabled = !VENTANA_OK; clip.innerHTML = '&#128206;';
 });
 
 $('tomarChk').addEventListener('change', async (e)=>{
@@ -646,7 +809,7 @@ function programar(){
   if(ACTIVO) tHilo = setInterval(()=>cargarHilo(false), 7000);
 }
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden){ pararTodo(); return; }
+  if(document.hidden){ soltarPendiente(true); pararTodo(); return; }
   cargarLista(); if(ACTIVO) cargarHilo(false);
   programar();
 });

@@ -37,6 +37,45 @@ const tipoDeMime = mime => {
   return 'document';
 };
 
+/* Documentos que WhatsApp recibe ademas de fotos, videos y PDF. Algunos
+   computadores no le ponen tipo al archivo (pasa con Excel cuando no hay
+   Office instalado), asi que se deduce de la extension. Traido de Senzo el
+   15 de diciembre de 2026. Lo que no este aqui se rechaza con un mensaje
+   claro, en vez de dejar que Meta lo devuelva con un error que no dice nada. */
+const DOCS = {
+  pdf:  'application/pdf',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls:  'application/vnd.ms-excel',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  doc:  'application/msword',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ppt:  'application/vnd.ms-powerpoint',
+};
+function mimeArchivo(mime, filename) {
+  const m = String(mime || '').toLowerCase().split(';')[0].trim();
+  if (m.startsWith('image/') || m.startsWith('video/') || m.startsWith('audio/')) return m;
+  if (Object.values(DOCS).includes(m)) return m;
+  const ext = (String(filename || '').toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || '';
+  return DOCS[ext] || '';
+}
+
+/* WhatsApp con nombre de usuario (2026): un mensaje puede llegar SIN el
+   celular y solo con el identificador de esa persona para este negocio
+   (BSUID, por ejemplo "CO.1660748169182590"). A ese contacto se le responde
+   con "recipient" en vez de "to". Mismo manejo que ya corre en Senzo.
+   Fuente: developers.facebook.com/documentation/business-messaging/whatsapp/business-scoped-user-ids */
+const esBSUID = id => /^[A-Z]{2}\.[A-Za-z0-9._-]{3,80}$/.test(String(id || ''));
+const destinoWA = id => (esBSUID(id)
+  ? { recipient_type: 'individual', recipient: String(id) }
+  : { to: id });
+
+/* Meta devuelve un identificador por cada mensaje que acepta. Con el llegan
+   despues los avisos de entregado, leido o no entregado. */
+async function wamidDe(r) {
+  try { const j = await r.json(); return (j && j.messages && j.messages[0] && j.messages[0].id) || null; }
+  catch (e) { return null; }
+}
+
 /* Los id de Meta son numericos. Sanear antes de usarlos en una ruta o en un
    nombre de archivo evita que alguien se salga de la carpeta. */
 const idLimpio = id => String(id || '').replace(/\D/g, '').slice(0, 40);
@@ -165,7 +204,7 @@ async function subirAMeta(buf, mime, filename) {
 async function enviarArchivo(telefono, mediaId, tipo, pie, filename) {
   const token = process.env.WHATSAPP_TOKEN;
   const phone = process.env.WHATSAPP_PHONE_ID;
-  const cuerpo = { messaging_product: 'whatsapp', to: telefono, type: tipo };
+  const cuerpo = { messaging_product: 'whatsapp', ...destinoWA(telefono), type: tipo };
   const parte = { id: mediaId };
   if (pie && tipo !== 'audio') parte.caption = String(pie).slice(0, 1000);
   if (tipo === 'document') parte.filename = filename || 'documento';
@@ -176,7 +215,7 @@ async function enviarArchivo(telefono, mediaId, tipo, pie, filename) {
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(cuerpo),
   });
-  if (r.ok) return { ok: true };
+  if (r.ok) return { ok: true, wamid: await wamidDe(r) };
 
   const t = await r.text().catch(() => '');
   console.error('[media] envio fallo', r.status, t.slice(0, 300));
@@ -225,4 +264,5 @@ async function leerJson(ruta) {
 }
 
 module.exports = { obtener, subirAMeta, enviarArchivo, tipoDeMime, idLimpio, TOPES,
+                   mimeArchivo, esBSUID, destinoWA, wamidDe,
                    guardarJson, leerJson };
