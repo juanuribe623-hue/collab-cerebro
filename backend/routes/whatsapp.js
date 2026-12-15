@@ -453,6 +453,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
   const ultimoCliente = [...historial].reverse().find(m => m.de === 'cliente');
   const tallaDicha = tallaDelMensaje(ultimoCliente && ultimoCliente.texto);
   let escalar = null, nombre = null, productos = [];
+  const vistos = [];   /* todo lo que salio en las busquedas de este turno */
   let resp = await llamarClaude(system, messages, herramientas);
 
   for (let i = 0; i < 3 && resp.stop_reason === 'tool_use'; i++) {
@@ -493,6 +494,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
           /* Solo se envian fotos de la ultima busqueda que trajo algo: si el
              modelo busca otra vez y no encuentra, no mandamos fotos viejas. */
           productos = r.items;
+          for (const it of r.items) if (!vistos.some(v => v.url === it.url)) vistos.push(it);
           out = r.texto;
         } catch (e) {
           console.error('[wa catalogo]', e.message);
@@ -511,7 +513,35 @@ async function correrAsistente(cfg, historialCompleto, origen) {
 
   const texto = (resp.content || [])
     .filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-  return { texto: texto || null, escalar, nombre, productos };
+  return { texto: texto || null, escalar, nombre, productos: fotosQueVienenAlCaso(texto, vistos, productos) };
+}
+
+/**
+ * Las fotos que se mandan son las de las piezas que el asistente nombro.
+ *
+ * El 15 de diciembre de 2026, en una misma conversacion, paso dos veces lo
+ * contrario. El asistente escribio "mira estas dos" y salieron tres fotos: la
+ * tercera eran unas medias que la busqueda habia traido y que el no penso
+ * recomendar. Y antes habia escrito "hay dos de Ette De Oro en Cartagena" y
+ * las fotos fueron de otras marcas, porque busco dos veces y solo se mandaba
+ * lo de la ultima busqueda.
+ *
+ * Ahora se mira todo lo que salio en las busquedas del turno y se mandan las
+ * piezas cuya marca o cuyo nombre aparece en el mensaje. Si el mensaje no
+ * nombra ninguna ("mira estas opciones"), se manda la ultima busqueda, como
+ * antes.
+ */
+const planoParaComparar = s => String(s || '')
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+function fotosQueVienenAlCaso(texto, vistos, ultimaBusqueda) {
+  const t = ' ' + planoParaComparar(texto) + ' ';
+  const nombradas = (vistos || []).filter(it => {
+    const marca = planoParaComparar(it.marca), titulo = planoParaComparar(it.titulo);
+    return (marca.length >= 3 && t.includes(' ' + marca + ' ')) ||
+           (titulo.length >= 5 && t.includes(' ' + titulo + ' '));
+  });
+  return (nombradas.length ? nombradas : (ultimaBusqueda || [])).slice(0, 3);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1768,6 +1798,6 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          causaDeFallo, textoDeFallo, esAvisoDeFallo,
                          aperturaDe, textoDeApertura, ventanaAbierta, nombreSaludo,
                          aperturaEnviada, aperturaBloqueada, anotarEstados, atenderMensaje,
-                         pensando, fallos, conLoPendienteAlFinal,
+                         pensando, fallos, conLoPendienteAlFinal, fotosQueVienenAlCaso,
                          conTildes, tallaDelMensaje,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };

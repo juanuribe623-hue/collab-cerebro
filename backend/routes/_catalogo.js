@@ -499,7 +499,20 @@ const VACIAS = new Set([
   'quiero', 'busco', 'necesito', 'tienen', 'tienes', 'hay', 'ropa',
 ]);
 
-const palabras = s => sinTildes(s).split(/[^a-z0-9]+/).filter(w => w.length > 2 && !VACIAS.has(w));
+/* Sin repetidas: con "para el día a día" la palabra "dia" entraba dos veces y
+   pesaba el doble. */
+const palabras = s => [...new Set(sinTildes(s).split(/[^a-z0-9]+/).filter(w => w.length > 2 && !VACIAS.has(w)))];
+
+/* Las palabras de un texto, enteras. La busqueda compara PALABRAS, no pedazos.
+   El 15 de diciembre de 2026 una clienta pidio vestidos "para el dia a dia" y
+   recibio unas medias: "dia" esta dentro de "me-dia-s", y con comparar pedazos
+   eso contaba como coincidencia. */
+const enPalabras = s => sinTildes(s).split(/[^a-z0-9]+/).filter(Boolean);
+
+/* "vestido" y "vestidos", "pantalon" y "pantalones" son la misma palabra. */
+const formas = w => [w, w.endsWith('s') ? w.slice(0, -1) : null, w.endsWith('es') ? w.slice(0, -2) : null].filter(x => x && x.length > 2);
+const mismaPalabra = (a, b) => { const fb = formas(b); return formas(a).some(x => fb.includes(x)); };
+const tienePalabra = (lista, k) => lista.some(w => mismaPalabra(w, k));
 
 /**
  * Filtra y ordena. Solo devuelve productos con al menos una variante
@@ -538,13 +551,13 @@ function buscar(productos, f) {
        talla antes de ese filtro hacia que un arete de talla unica entrara en
        una busqueda de vestidos solo por existir. */
     let puntajeTexto = 0;
-    const titulo = sinTildes(p.titulo);
-    const marca  = sinTildes(p.marca);
+    const titulo = enPalabras(p.titulo);
+    const marca  = enPalabras(p.marca);
     for (const k of claves) {
-      if (p.tags.includes(k))                   puntajeTexto += 4;  /* etiqueta exacta: "vestidos" */
-      else if (p.tags.some(t => t.includes(k))) puntajeTexto += 2;
-      if (titulo.includes(k))                   puntajeTexto += 3;
-      if (marca.includes(k))                    puntajeTexto += 2;
+      if (p.tags.some(t => mismaPalabra(t, k)))                puntajeTexto += 4;  /* etiqueta exacta: "vestidos" */
+      else if (p.tags.some(t => tienePalabra(enPalabras(t), k))) puntajeTexto += 2;  /* etiqueta de varias palabras */
+      if (tienePalabra(titulo, k))                             puntajeTexto += 3;
+      if (tienePalabra(marca, k))                              puntajeTexto += 2;
     }
     if (claves.length && puntajeTexto === 0) continue;  /* pidio algo concreto y no se parece en nada */
 
@@ -568,12 +581,19 @@ function buscar(productos, f) {
        El problema real nunca fue el orden, era que estas piezas se mostraban
        como si fueran de la talla pedida. Por eso la bandera solo viaja hasta
        el texto del modelo y el pie de foto, para decir la verdad. */
-    resultados.push({ p, sirven, puntaje, tallaConfirmada });
+    resultados.push({ p, sirven, puntaje, puntajeTexto, tallaConfirmada });
   }
 
+  /* Lo que se parece poco a lo pedido, comparado con lo que mas se parece, se
+     queda por fuera. Con "vestido fresco para el dia a dia" un accesorio que
+     solo coincide en una palabra suelta no acompaña a los vestidos: es mejor
+     mostrar dos piezas que vienen al caso que tres con una que no. */
+  const mejor = Math.max(0, ...resultados.map(r => r.puntajeTexto));
+  const alCaso = resultados.filter(r => r.puntajeTexto * 2 >= mejor);
+
   /* A igual puntaje, lo mas nuevo primero: en moda eso es lo que vale. */
-  resultados.sort((a, b) => b.puntaje - a.puntaje || b.p.desde - a.p.desde);
-  return resultados;
+  alCaso.sort((a, b) => b.puntaje - a.puntaje || b.p.desde - a.p.desde);
+  return alCaso;
 }
 
 const pesos = n => '$' + new Intl.NumberFormat('es-CO').format(Math.round(n));
@@ -612,7 +632,10 @@ function paraElModelo(items, tallaPedida) {
     ...lineas,
     '',
     'Las fotos se le envían solas al cliente detrás de tu mensaje, con nombre,',
-    'marca, precio, en qué tienda está y el link. No repitas nada de eso.',
+    'marca, precio, en qué tienda está y el link. No repitas precio ni link.',
+    'Se envían las fotos de las piezas que nombres por su marca o por su nombre.',
+    'Si alguna no viene al caso, no la nombres y no se le envía. Si no nombras',
+    'ninguna, se le envían todas las de esta lista.',
     '',
     /* Sin esta advertencia el modelo daba por hecho que todo lo devuelto era
        de la talla pedida, y terminaba ofreciendo como XL piezas de las que no
@@ -706,5 +729,5 @@ module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos };
 /* Expuesto para probar la logica pura sin red ni base de datos. */
 module.exports._test = {
   normalizar, normalizarGQL, buscar, normTalla, indiceOpcion,
-  dominioValido, tokenDe, limpio, palabras, paraElModelo,
+  dominioValido, tokenDe, limpio, palabras, paraElModelo, mismaPalabra, sinTildes,
 };
