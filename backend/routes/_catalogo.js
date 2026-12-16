@@ -586,9 +586,34 @@ function marcasDelAnuncio(anuncio, productos, dominio) {
  *
  * f.soloMarca          deja unicamente las piezas de esa marca.
  * f.marcasPreferidas   a igual parecido, primero las piezas de esas marcas.
+ * f.textoAnuncio       lo que el equipo escribio que muestra el anuncio. Solo
+ *                      desempata: entre piezas igual de parecidas a lo pedido,
+ *                      van primero las que se ven en el anuncio.
  */
+/* Cuanto se parece una pieza a unas palabras. Cada palabra (o su sinonimo)
+   cuenta una sola vez, por su mejor coincidencia. */
+function puntosDeTexto(p, claves) {
+  const titulo = enPalabras(p.titulo);
+  const marca  = enPalabras(p.marca);
+  let total = 0;
+  for (const clave of claves) {
+    let mejorDeLaClave = 0;
+    for (const k of variantesDe(clave)) {
+      let pts = 0;
+      if (p.tags.some(t => mismaPalabra(t, k)))                  pts += 4;  /* etiqueta exacta: "vestidos" */
+      else if (p.tags.some(t => tienePalabra(enPalabras(t), k))) pts += 2;  /* etiqueta de varias palabras */
+      if (tienePalabra(titulo, k))                               pts += 3;
+      if (tienePalabra(marca, k))                                pts += 2;
+      if (pts > mejorDeLaClave) mejorDeLaClave = pts;
+    }
+    total += mejorDeLaClave;
+  }
+  return total;
+}
+
 function buscar(productos, f) {
   const claves    = palabras(f.texto);
+  const clavesAnuncio = palabras(f.textoAnuncio);
   const soloMarca = f.soloMarca ? enFrase(f.soloMarca).trim() : null;
   const preferidas = (f.marcasPreferidas || []).map(m => enFrase(m).trim());
   const talla     = normTalla(f.talla);
@@ -623,22 +648,7 @@ function buscar(productos, f) {
        producto tiene algo que ver con lo que pidieron. Sumarle los puntos de
        talla antes de ese filtro hacia que un arete de talla unica entrara en
        una busqueda de vestidos solo por existir. */
-    let puntajeTexto = 0;
-    const titulo = enPalabras(p.titulo);
-    const marca  = enPalabras(p.marca);
-    for (const clave of claves) {
-      /* La palabra del cliente o su sinonimo: cuenta una sola vez, la mejor. */
-      let mejorDeLaClave = 0;
-      for (const k of variantesDe(clave)) {
-        let pts = 0;
-        if (p.tags.some(t => mismaPalabra(t, k)))                  pts += 4;  /* etiqueta exacta: "vestidos" */
-        else if (p.tags.some(t => tienePalabra(enPalabras(t), k))) pts += 2;  /* etiqueta de varias palabras */
-        if (tienePalabra(titulo, k))                               pts += 3;
-        if (tienePalabra(marca, k))                                pts += 2;
-        if (pts > mejorDeLaClave) mejorDeLaClave = pts;
-      }
-      puntajeTexto += mejorDeLaClave;
-    }
+    const puntajeTexto = puntosDeTexto(p, claves);
     if (claves.length && puntajeTexto === 0) continue;  /* pidio algo concreto y no se parece en nada */
 
     /* Sabemos que esta pieza le sirve a quien pidio esa talla. Si no se pidio
@@ -664,7 +674,9 @@ function buscar(productos, f) {
        El problema real nunca fue el orden, era que estas piezas se mostraban
        como si fueran de la talla pedida. Por eso la bandera solo viaja hasta
        el texto del modelo y el pie de foto, para decir la verdad. */
-    resultados.push({ p, sirven, puntaje, puntajeTexto, tallaConfirmada });
+    /* Que tanto se parece a lo que se ve en el anuncio. No decide si entra. */
+    const afin = clavesAnuncio.length ? puntosDeTexto(p, clavesAnuncio) : 0;
+    resultados.push({ p, sirven, puntaje, puntajeTexto, tallaConfirmada, afin });
   }
 
   /* Lo que se parece poco a lo pedido, comparado con lo que mas se parece, se
@@ -674,8 +686,12 @@ function buscar(productos, f) {
   const mejor = Math.max(0, ...resultados.map(r => r.puntajeTexto));
   const alCaso = resultados.filter(r => r.puntajeTexto * 2 >= mejor);
 
-  /* A igual puntaje, lo mas nuevo primero: en moda eso es lo que vale. */
-  alCaso.sort((a, b) => b.puntaje - a.puntaje || b.p.desde - a.p.desde);
+  /* A igual puntaje, primero lo que se ve en el anuncio por el que llego la
+     persona, y despues lo mas nuevo, que en moda es lo que vale.
+     El 16 de diciembre de 2026, ya con la busqueda dentro de la marca, a
+     quien pregunto "que piezas tienen" de la coleccion le salieron tres
+     bolsos de $1.900.000, que eran lo mas nuevo, y no los conjuntos del video. */
+  alCaso.sort((a, b) => b.puntaje - a.puntaje || b.afin - a.afin || b.p.desde - a.p.desde);
   return alCaso;
 }
 
@@ -781,14 +797,15 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
   const delAnuncio = marcasDelAnuncio(filtros.anuncio, productos, dominio);
   const marca = !filtros.fueraDelAnuncio && delAnuncio.unica ? delAnuncio.unica : null;
 
+  const textoAnuncio = (filtros.anuncio && filtros.anuncio.muestra) || '';
   let crudos, encabezado = null;
   if (marca) {
-    crudos = buscar(productos, { ...filtros, soloMarca: marca.plano });
+    crudos = buscar(productos, { ...filtros, soloMarca: marca.plano, textoAnuncio });
     encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}, así que busqué solo dentro de ${marca.nombre}.`;
     if (!crudos.length) {
       /* Con esas palabras no hay nada de la marca. Antes de salirse a otras
          marcas, que fue justo el error, se muestran las piezas de ella. */
-      crudos = buscar(productos, { ...filtros, texto: '', soloMarca: marca.plano });
+      crudos = buscar(productos, { ...filtros, texto: '', soloMarca: marca.plano, textoAnuncio });
       if (crudos.length) {
         encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}. Con esas palabras no encontré nada ` +
           `dentro de ${marca.nombre}, así que estas son piezas de ${marca.nombre} que sí están disponibles. ` +
@@ -807,7 +824,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
       };
     }
   } else {
-    crudos = buscar(productos, { ...filtros, marcasPreferidas: delAnuncio.todas.map(m => m.plano) });
+    crudos = buscar(productos, { ...filtros, marcasPreferidas: delAnuncio.todas.map(m => m.plano), textoAnuncio });
   }
   crudos = crudos.slice(0, 3);
 

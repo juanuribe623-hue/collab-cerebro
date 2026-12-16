@@ -266,6 +266,25 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
      'si de la marca no hay nada que cumpla, no se rellena con otras marcas');
   ok(r9.items.length <= 3 && antes.items.length <= 3, 'nunca salen mas de tres piezas');
 
+  /* El mismo 16 de diciembre, a las 5:34 p. m., otra clienta del anuncio de
+     Manuela Cabrales pregunto "que piezas tienen" y recibio el pareo, el
+     llavero y el anillo, presentados como "las piezas de la coleccion". */
+  console.log('\nCaso 10: "vi la colección y quiero saber qué piezas tienen"');
+  const nuevos = [
+    pieza('bolso-nodosa', 'BOLSO NODOSA SHAQUIRAS', 'Manuela Cabrales', ['bolsos', 'carteras'], [['multicolor', 'unica', 1900000]], '2026-12-14'),
+    pieza('bolso-flava', 'BOLSO FLAVA SHAQUIRAS', 'Manuela Cabrales', ['bolsos', 'carteras'], [['multicolor', 'unica', 1900000]], '2026-12-14'),
+    pieza('bolso-bigotillo', 'BOLSO BIGOTILLO SHAQUIRAS', 'Manuela Cabrales', ['bolsos', 'carteras'], [['multicolor', 'unica', 1900000]], '2026-12-14'),
+  ].map(normalizar);
+  ponerCatalogo('casaprecis.com', [...tienda, ...nuevos]);
+  for (const pregunta of ['piezas de la colección de Manuela Cabrales', 'Flor de Mayo', 'colección']) {
+    const r10 = await buscarEnTienda(cfg, { texto: pregunta, anuncio: anuncioMC });
+    ok(marcas(r10) === 'Manuela Cabrales' && r10.items[0].titulo === 'PANTALÓN VEXILLARIA BLOCK PRINT' && !r10.items.some(i => /SHAQUIRAS/.test(i.titulo)),
+       `"${pregunta}": salen primero las piezas que se ven en el video, no los tres bolsos mas nuevos`);
+  }
+  const bolsos = await buscarEnTienda(cfg, { texto: 'bolsos', anuncio: anuncioMC });
+  ok(bolsos.items.length === 3 && bolsos.items.every(i => /SHAQUIRAS/.test(i.titulo)), 'y si lo que pide son bolsos, le salen los bolsos');
+  ponerCatalogo('casaprecis.com', tienda);
+
   console.log('\nCaso 01: "conjunto" y "set" son lo mismo');
   const conj = await buscarEnTienda(cfg, { texto: 'conjunto vinotinto' });
   ok(conj.items[0].titulo === 'SET VINOTINTO', 'pedir el conjunto vinotinto encuentra el set vinotinto');
