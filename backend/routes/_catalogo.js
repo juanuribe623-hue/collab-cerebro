@@ -514,12 +514,83 @@ const formas = w => [w, w.endsWith('s') ? w.slice(0, -1) : null, w.endsWith('es'
 const mismaPalabra = (a, b) => { const fb = formas(b); return formas(a).some(x => fb.includes(x)); };
 const tienePalabra = (lista, k) => lista.some(w => mismaPalabra(w, k));
 
+/* Dos palabras para lo mismo. La clienta dice "conjunto" y en la tienda la
+   pieza se llama "set": sin esto la busqueda no los junta. Corta a proposito:
+   cada pareja de mas es una coincidencia que nadie pidio. */
+const SINONIMOS = { conjunto: ['set'], set: ['conjunto'] };
+const variantesDe = k => [k, ...(SINONIMOS[k] || SINONIMOS[k.replace(/s$/, '')] || [])];
+
+/* Para comparar frases enteras: sin tildes, sin signos, con un espacio a cada
+   lado. " manuela cabrales " esta dentro de " coleccion de manuela cabrales ". */
+const enFrase = s => ' ' + sinTildes(s).replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+
+/**
+ * Las marcas de la tienda que el anuncio nombra.
+ *
+ * El 16 de diciembre de 2026 una clienta llego por el anuncio de la coleccion
+ * Flor de Mayo, de Manuela Cabrales, y recibio un llavero y un anillo de otra
+ * marca: la busqueda encontro la palabra "flor" en cualquier parte de la
+ * tienda. Con esto se sabe de que marca habla el anuncio, comparando su texto
+ * con las marcas que de verdad existen en el catalogo.
+ *
+ * Se compara el nombre completo de la marca, no palabras sueltas, y se dejan
+ * por fuera los nombres muy cortos, que aparecen por accidente en cualquier
+ * frase.
+ */
+function marcasEnTexto(texto, productos) {
+  const t = enFrase(texto);
+  if (t.trim().length < 5) return [];
+  const vistas = new Map();
+  for (const p of productos || []) {
+    const frase = enFrase(p.marca);
+    const plano = frase.trim();
+    if (plano.length < 5 || vistas.has(plano)) continue;
+    if (t.includes(frase)) vistas.set(plano, { nombre: p.marca, plano });
+  }
+  return [...vistas.values()];
+}
+
+/**
+ * La marca de la campaña, si el anuncio es de una sola.
+ *
+ * Solo cuenta lo que dice el anuncio mismo: el nombre que le puso el equipo,
+ * su titular y su texto. Lo que el equipo escribio en "que muestra" no decide:
+ * un anuncio de tienda puede mostrar piezas de ocho marcas y que solo una este
+ * hoy en la pagina, y eso no lo vuelve una campaña de esa marca. Con las
+ * marcas de "que muestra" no se restringe nada, solo se ponen primero.
+ *
+ * Dos cuidados, que salieron de mirar las 130 marcas reales de Casa Precis:
+ *  - La tienda misma figura como marca ("Casa Precis") y casi todo anuncio la
+ *    nombra. Esa no cuenta: se reconoce porque es el nombre del dominio.
+ *  - Hay marcas de una sola palabra comun (Legado, Autora, Antigua, Senda).
+ *    En el texto largo del anuncio pueden aparecer por accidente, asi que una
+ *    marca de una palabra solo cuenta si esta en el nombre o en el titular,
+ *    que son cortos y se escriben a proposito.
+ */
+function marcasDelAnuncio(anuncio, productos, dominio) {
+  if (!anuncio) return { unica: null, todas: [] };
+  const laTienda = String(dominio || '').split('.')[0].replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const sinLaTienda = lista => lista.filter(m => !laTienda || m.plano.replace(/ /g, '') !== laTienda);
+  const enCorto = marcasEnTexto([anuncio.nombre, anuncio.titular].filter(Boolean).join(' . '), productos);
+  const enLargo = marcasEnTexto(anuncio.cuerpo, productos).filter(m => m.plano.includes(' '));
+  const propio  = sinLaTienda([...enCorto, ...enLargo.filter(m => !enCorto.some(x => x.plano === m.plano))]);
+  const muestra = sinLaTienda(marcasEnTexto(anuncio.muestra, productos));
+  const todas = [...propio, ...muestra.filter(m => !propio.some(x => x.plano === m.plano))];
+  const unica = propio.length === 1 ? propio[0] : null;
+  return { unica, todas };
+}
+
 /**
  * Filtra y ordena. Solo devuelve productos con al menos una variante
  * disponible que cumpla talla, color y presupuesto pedidos.
+ *
+ * f.soloMarca          deja unicamente las piezas de esa marca.
+ * f.marcasPreferidas   a igual parecido, primero las piezas de esas marcas.
  */
 function buscar(productos, f) {
   const claves    = palabras(f.texto);
+  const soloMarca = f.soloMarca ? enFrase(f.soloMarca).trim() : null;
+  const preferidas = (f.marcasPreferidas || []).map(m => enFrase(m).trim());
   const talla     = normTalla(f.talla);
   const color     = sinTildes(f.color);
   const precioMax = Number(f.precioMax) > 0 ? Number(f.precioMax) : null;
@@ -528,6 +599,8 @@ function buscar(productos, f) {
   const resultados = [];
 
   for (const p of productos) {
+    const marcaPlana = enFrase(p.marca).trim();
+    if (soloMarca && marcaPlana !== soloMarca) continue;
     /* Variantes que sirven: disponibles y dentro de lo que pidio el cliente. */
     const sirven = p.disponibles.filter(v => {
       if (color && v.color && !v.color.includes(color)) return false;
@@ -553,11 +626,18 @@ function buscar(productos, f) {
     let puntajeTexto = 0;
     const titulo = enPalabras(p.titulo);
     const marca  = enPalabras(p.marca);
-    for (const k of claves) {
-      if (p.tags.some(t => mismaPalabra(t, k)))                puntajeTexto += 4;  /* etiqueta exacta: "vestidos" */
-      else if (p.tags.some(t => tienePalabra(enPalabras(t), k))) puntajeTexto += 2;  /* etiqueta de varias palabras */
-      if (tienePalabra(titulo, k))                             puntajeTexto += 3;
-      if (tienePalabra(marca, k))                              puntajeTexto += 2;
+    for (const clave of claves) {
+      /* La palabra del cliente o su sinonimo: cuenta una sola vez, la mejor. */
+      let mejorDeLaClave = 0;
+      for (const k of variantesDe(clave)) {
+        let pts = 0;
+        if (p.tags.some(t => mismaPalabra(t, k)))                  pts += 4;  /* etiqueta exacta: "vestidos" */
+        else if (p.tags.some(t => tienePalabra(enPalabras(t), k))) pts += 2;  /* etiqueta de varias palabras */
+        if (tienePalabra(titulo, k))                               pts += 3;
+        if (tienePalabra(marca, k))                                pts += 2;
+        if (pts > mejorDeLaClave) mejorDeLaClave = pts;
+      }
+      puntajeTexto += mejorDeLaClave;
     }
     if (claves.length && puntajeTexto === 0) continue;  /* pidio algo concreto y no se parece en nada */
 
@@ -571,6 +651,9 @@ function buscar(productos, f) {
       puntaje += sirven.some(v => v.talla === talla) ? 4 : 1;  /* exacta pesa mas que unica */
     }
     if (color && sirven.some(v => v.color && v.color.includes(color))) puntaje += 3;
+    /* Solo ordena: una pieza de las marcas del anuncio no entra por serlo, pero
+       si ya venia al caso, va primero. */
+    if (preferidas.includes(marcaPlana)) puntaje += 2;
 
     /* tallaConfirmada NO toca el puntaje, y eso es deliberado. El orden que ya
        habia es correcto: con "vestidos talla XL" los textos empatan y el +4 de
@@ -598,13 +681,16 @@ function buscar(productos, f) {
 
 const pesos = n => '$' + new Intl.NumberFormat('es-CO').format(Math.round(n));
 
+/* El enlace va en el pie de cada foto y el cliente lo ve entero. Antes cargaba
+   cinco parametros y ocupaba tres renglones del celular; el 16 de diciembre de
+   2026 Casa Precis pidio enlaces mas legibles. Quedan los tres que identifican
+   de donde vino la visita. La pieza ya va en la direccion misma, asi que
+   utm_content y utm_term no decian nada nuevo. */
 function linkDe(dominio, handle, utm) {
   const u = new URLSearchParams({
     utm_source:   'whatsapp',
     utm_medium:   'asistente',
     utm_campaign: (utm && utm.campaign) || 'asistente-whatsapp',
-    utm_content:  'catalogo',
-    utm_term:     handle,
   });
   return `https://${dominio}/products/${handle}?${u}`;
 }
@@ -613,7 +699,7 @@ function linkDe(dominio, handle, utm) {
  * Lo que el asistente ve. Texto corto y plano: el modelo no necesita el JSON
  * completo y cada campo de mas es una oportunidad de que invente.
  */
-function paraElModelo(items, tallaPedida) {
+function paraElModelo(items, tallaPedida, encabezado) {
   const lineas = items.map((it, i) => {
     const tallas = it.tallas.join(', ');
     return `${i + 1}. ${it.titulo} | ${it.marca} | ${pesos(it.precio)}` +
@@ -628,6 +714,7 @@ function paraElModelo(items, tallaPedida) {
   const enTienda = items.filter(it => it.sedes && it.sedes.length);
   const sinTalla = tallaPedida ? items.filter(it => !it.tallaConfirmada) : [];
   return [
+    ...(encabezado ? [encabezado, ''] : []),
     `Encontré ${items.length}:`,
     ...lineas,
     '',
@@ -636,6 +723,8 @@ function paraElModelo(items, tallaPedida) {
     'Se envían las fotos de las piezas que nombres por su marca o por su nombre.',
     'Si alguna no viene al caso, no la nombres y no se le envía. Si no nombras',
     'ninguna, se le envían todas las de esta lista.',
+    'Son máximo tres. Después de mostrarlas espera a que la persona te diga cuál',
+    'le gustó: no busques ni mandes más piezas hasta que responda o te pida otras.',
     '',
     /* Sin esta advertencia el modelo daba por hecho que todo lo devuelto era
        de la talla pedida, y terminaba ofreciendo como XL piezas de las que no
@@ -647,6 +736,8 @@ function paraElModelo(items, tallaPedida) {
          '']
       : []),
     'LO QUE TIENES QUE LOGRAR CON ESTE MENSAJE: que la persona vaya a la tienda.',
+    'Excepción: si ya te dijo que quiere comprar por aquí, que no puede ir o que',
+    'está en otra ciudad, no la mandes a la tienda. Ayúdale a comprar por este chat.',
     enTienda.length
       ? `Nombra la sede donde está lo que le gustó (${[...new Set(enTienda.flatMap(i => i.sedes))].join(', ')}) ` +
         'e invítala a pasar a medírselo. Pregúntale cuál sede le queda mejor. ' +
@@ -686,15 +777,53 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
     };
   }
 
-  const crudos = buscar(productos, filtros).slice(0, 3);
+  /* De que marca es el anuncio por el que llego la persona, si llego por uno. */
+  const delAnuncio = marcasDelAnuncio(filtros.anuncio, productos, dominio);
+  const marca = !filtros.fueraDelAnuncio && delAnuncio.unica ? delAnuncio.unica : null;
+
+  let crudos, encabezado = null;
+  if (marca) {
+    crudos = buscar(productos, { ...filtros, soloMarca: marca.plano });
+    encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}, así que busqué solo dentro de ${marca.nombre}.`;
+    if (!crudos.length) {
+      /* Con esas palabras no hay nada de la marca. Antes de salirse a otras
+         marcas, que fue justo el error, se muestran las piezas de ella. */
+      crudos = buscar(productos, { ...filtros, texto: '', soloMarca: marca.plano });
+      if (crudos.length) {
+        encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}. Con esas palabras no encontré nada ` +
+          `dentro de ${marca.nombre}, así que estas son piezas de ${marca.nombre} que sí están disponibles. ` +
+          'No le digas que son lo que pidió: preséntalas como lo que hay de la colección y pregúntale cuál se parece a lo que vio.';
+      }
+    }
+    if (!crudos.length) {
+      console.log(`[catalogo] anuncio de ${marca.nombre}: no hay piezas de la marca que cumplan lo pedido`);
+      return {
+        items: [], marca: marca.nombre,
+        texto: `Esta persona llegó por el anuncio de ${marca.nombre} y en la página no hay piezas de ${marca.nombre} ` +
+               'disponibles con lo que pidió. Eso no quiere decir que no estén en la tienda: no todo lo de sala está cargado. ' +
+               'No le muestres piezas de otras marcas por tu cuenta. Dile que le confirmas con el equipo qué hay de ' +
+               `${marca.nombre} y pasa la conversación a una persona, o pregúntale si quiere ver algo parecido de otras marcas. ` +
+               'Solo si te dice que sí, vuelve a buscar con otras_marcas en true.',
+      };
+    }
+  } else {
+    crudos = buscar(productos, { ...filtros, marcasPreferidas: delAnuncio.todas.map(m => m.plano) });
+  }
+  crudos = crudos.slice(0, 3);
 
   if (!crudos.length) {
+    /* El 16 de diciembre de 2026 una clienta pidio el precio del "conjunto
+       cafetero" y la respuesta fue que no aparecia en la web. No es lo mismo
+       no encontrar unas palabras que saber que la pieza no existe. */
     return {
       items: [],
-      texto: 'No hay nada con esas características. Eso no quiere decir que no ' +
-             'haya en la tienda: no todo el producto de sala está cargado. ' +
-             'Ofrécele buscar algo parecido, o pasa la conversación a una ' +
-             'persona para que revise en sala.',
+      texto: 'No encontré nada con esas palabras. Eso NO quiere decir que la pieza no exista: ' +
+             'puede que la persona la haya descrito con otras palabras o con un error de escritura, ' +
+             'y además no todo lo de sala está cargado en la página. ' +
+             'No le digas que no está en la web ni que no la tenemos: todavía no sabes de cuál pieza habla. ' +
+             'Primero confirma a cuál se refiere. Si llegó por un anuncio, pregúntale cuál de las piezas de ese anuncio es, ' +
+             'nombrando dos o tres que se parezcan a lo que dijo. Si no, pídele una foto o que te la describa. ' +
+             'Cuando ya sepas cuál es y siga sin aparecer, pasa la conversación a una persona para que revise en sala.',
     };
   }
 
@@ -721,7 +850,8 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
     };
   });
 
-  return { items, texto: paraElModelo(items, normTalla(filtros.talla)) };
+  return { items, marca: marca ? marca.nombre : null,
+           texto: paraElModelo(items, normTalla(filtros.talla), encabezado) };
 }
 
 module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos };
@@ -730,4 +860,7 @@ module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos };
 module.exports._test = {
   normalizar, normalizarGQL, buscar, normTalla, indiceOpcion,
   dominioValido, tokenDe, limpio, palabras, paraElModelo, mismaPalabra, sinTildes,
+  marcasEnTexto, marcasDelAnuncio, linkDe,
+  /* Para probar buscarEnTienda sin red: deja un catalogo ya cargado. */
+  ponerCatalogo: (dominio, productos) => cache.set(dominio, { ts: Date.now(), productos }),
 };

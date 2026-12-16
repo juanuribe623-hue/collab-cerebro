@@ -193,5 +193,100 @@ ok(fotosQueVienenAlCaso('Te muestro el VESTIDO IKAN.', tres, tres).map(i => i.ti
 ok(fotosQueVienenAlCaso('No encontré nada así.', [], []).length === 0, 'sin busqueda no hay fotos');
 ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).length === 0, 'una marca de una o dos letras no cuenta como nombrada');
 
-console.log(fallos ? `\n${fallos} FALLAS\n` : '\nTodo pasa.\n');
-process.exit(fallos ? 1 : 0);
+/* ------------------------------------------------------------------ */
+/* Primera revision de conversaciones de Casa Precis, 16 de diciembre   */
+/* de 2026. Los casos son los del reporte, con sus nombres reales.      */
+/* ------------------------------------------------------------------ */
+(async () => {
+  const { marcasEnTexto, marcasDelAnuncio, linkDe, ponerCatalogo } = _test;
+  const { buscarEnTienda } = require('./routes/_catalogo');
+  const pieza = (handle, title, vendor, tags, variantes, fecha = '2026-12-01') => ({
+    handle, title, vendor, tags, published_at: fecha, images: [{ src: `https://x/${handle}.jpg` }],
+    options: [{ name: 'Color' }, { name: 'Talla' }],
+    variants: variantes.map(([c, t, precio]) => ({ option1: c, option2: t, price: String(precio), available: true })),
+  });
+  const tienda = [
+    pieza('anillo-flor', 'ANILLO FLOR', 'Sol de Flor', ['anillos', 'joyeria'], [['dorado', 'unica', 143000]]),
+    pieza('llavero-flor-campana', 'LLAVERO FLOR CAMPANA', 'Sol de Flor', ['llaveros'], [['dorado', 'unica', 190000]]),
+    pieza('pareo-flor-amazona', 'PAREO FLOR AMAZONA', 'Flor Amazona', ['pareos'], [['azul', 'unica', 200000]]),
+    pieza('pantalon-vexillaria', 'PANTALÓN VEXILLARIA BLOCK PRINT', 'Manuela Cabrales', ['pantalones'], [['verde', 's', 380000], ['verde', 'm', 380000]]),
+    pieza('top-muscifera', 'TOP DE SEDA MUSCIFERA', 'Manuela Cabrales', ['tops', 'blusas'], [['verde', 's', 200000]]),
+    pieza('chal-heliconia', 'CHAL DE LANA HELICONIA', 'Manuela Cabrales', ['chales'], [['gris', 'unica', 2500000]]),
+    pieza('vestido-trianae', 'VESTIDO LARGO TRIANAE', 'Manuela Cabrales', ['vestidos'], [['azul', 'm', 595000]]),
+    pieza('set-vinotinto', 'SET VINOTINTO', 'Diana Buelvas', ['sets'], [['vinotinto', '10', 1473200]], '2026-11-01'),
+    pieza('set-urbano', 'SET URBANO', 'Santo Azul', ['sets'], [['negro', 'm', 400000]], '2026-12-10'),
+    pieza('vestido-fiesta', 'VESTIDO FIESTA', 'Santo Azul', ['vestidos'], [['negro', 'm', 560000]]),
+    /* En la tienda real la casa misma figura como marca, y hay marcas de una sola palabra comun. */
+    pieza('bono-regalo', 'BONO DE REGALO', 'Casa Precis', ['bonos'], [['unico', 'unica', 100000]]),
+    pieza('bolso-flecos', 'BOLSO FLECOS NEGRO', 'Legado', ['bolsos'], [['negro', 'unica', 450000]]),
+  ].map(normalizar);
+  ponerCatalogo('casaprecis.com', tienda);
+  const cfg = { shopify: 'casaprecis.com', utm: { campaign: 'pris-whatsapp' } };
+
+  const anuncioMC = {
+    tipo: 'ad', nombre: 'Manuela Cabrales, Flor de Mayo (campaña aparte)', titular: 'Manuela Cabrales en la Calle 79',
+    cuerpo: 'Flor de Mayo, la nueva colección de Manuela Cabrales, ya está en Casa Precis.', tienda: 'Calle 79',
+    muestra: 'Colección Flor de Mayo de Manuela Cabrales: conjunto verde de pantalón y top con flores moradas (Vexillaria), conjunto azul con flores fucsia, conjunto rosado con flores, chal gris con hojas',
+  };
+  const anuncioG2 = {
+    tipo: 'ad', nombre: 'Lo que llegó esta semana (G2)', titular: 'Lo que llegó esta semana a la Calle 79',
+    cuerpo: 'Esto es lo que acaba de entrar a la Calle 79, y de casi todo hay pocas unidades.', tienda: 'Calle 79',
+    muestra: 'Set vinotinto de Diana Buelvas, Cartera plateada de Lina Enriquez, Set blueberry de Mercy Mercy, Set Bernarda Rayas',
+  };
+  const marcas = r => [...new Set(r.items.map(i => i.marca))].join(',');
+
+  console.log('\nCaso 09: llega por el anuncio de una marca');
+  const D = 'casaprecis.com';
+  ok(marcasDelAnuncio(anuncioMC, tienda, D).unica.nombre === 'Manuela Cabrales', 'el anuncio de Flor de Mayo se reconoce como campaña de Manuela Cabrales');
+  ok(marcasDelAnuncio(anuncioMC, tienda, D).todas.every(m => m.nombre !== 'Casa Precis'), 'que el anuncio diga "ya está en Casa Precis" no cuenta como otra marca: es la tienda');
+  ok(marcasDelAnuncio({ tipo: 'ad', nombre: 'Regalos (G9)', titular: 'Calle 79', cuerpo: 'Piezas que dejan un legado, de marcas colombianas.' }, tienda, D).unica === null,
+     'una marca de una sola palabra que aparece suelta en el texto no vuelve el anuncio una campaña de esa marca');
+  ok(marcasDelAnuncio({ tipo: 'ad', nombre: 'Legado, bolsos nuevos', titular: 'Calle 79', cuerpo: 'Llegaron.' }, tienda, D).unica.nombre === 'Legado',
+     'pero si el equipo la pone en el nombre del anuncio, si');
+  ok(marcasDelAnuncio(anuncioG2, tienda).unica === null, 'un anuncio de tienda con piezas de varias marcas no es campaña de marca');
+  ok(marcasDelAnuncio(anuncioG2, tienda).todas.map(m => m.nombre).join() === 'Diana Buelvas', 'pero se sabe cuales marcas de la tienda muestra');
+  ok(marcasDelAnuncio(null, tienda).unica === null && marcasDelAnuncio({ tipo: 'ad' }, tienda).unica === null, 'sin anuncio, o con un anuncio sin texto, no hay marca');
+  ok(marcasEnTexto('flor de mayo', tienda).length === 0, '"Flor de Mayo" no se confunde con la marca Sol de Flor ni con Flor Amazona');
+  ok(marcasEnTexto('un regalo de sol de flor', tienda)[0].nombre === 'Sol de Flor', 'una marca se reconoce por su nombre completo');
+
+  const antes = await buscarEnTienda(cfg, { texto: 'Flor de Mayo' });
+  ok(/Sol de Flor/.test(marcas(antes)), 'sin saber del anuncio, "Flor de Mayo" trae el anillo y el llavero de otra marca (lo que paso)');
+  const r9 = await buscarEnTienda(cfg, { texto: 'Flor de Mayo', anuncio: anuncioMC });
+  ok(r9.items.length > 0 && marcas(r9) === 'Manuela Cabrales', 'sabiendo del anuncio, solo salen piezas de Manuela Cabrales');
+  ok(r9.marca === 'Manuela Cabrales' && /solo dentro de Manuela Cabrales|piezas de Manuela Cabrales/.test(r9.texto), 'y al asistente se le dice que busco dentro de esa marca');
+  const chal = await buscarEnTienda(cfg, { texto: 'chal', anuncio: anuncioMC });
+  ok(chal.items[0].titulo === 'CHAL DE LANA HELICONIA' && chal.items.length === 1, 'dentro de la marca se sigue buscando lo que pidio');
+  const nada = await buscarEnTienda(cfg, { texto: 'anillo', anuncio: anuncioMC });
+  ok(nada.items.length > 0 && marcas(nada) === 'Manuela Cabrales' && /no encontré nada dentro de Manuela Cabrales/.test(nada.texto),
+     'si pide algo que la marca no tiene, se le muestra la coleccion y no el anillo de otra marca');
+  const fuera = await buscarEnTienda(cfg, { texto: 'anillo', anuncio: anuncioMC, fueraDelAnuncio: true });
+  ok(marcas(fuera) === 'Sol de Flor', 'cuando la persona pide otras marcas, se le muestran');
+  const sinPiezas = await buscarEnTienda(cfg, { texto: 'vestido', color: 'dorado', anuncio: anuncioMC });
+  ok(sinPiezas.items.length === 0 && /No le muestres piezas de otras marcas/.test(sinPiezas.texto) && sinPiezas.marca === 'Manuela Cabrales',
+     'si de la marca no hay nada que cumpla, no se rellena con otras marcas');
+  ok(r9.items.length <= 3 && antes.items.length <= 3, 'nunca salen mas de tres piezas');
+
+  console.log('\nCaso 01: "conjunto" y "set" son lo mismo');
+  const conj = await buscarEnTienda(cfg, { texto: 'conjunto vinotinto' });
+  ok(conj.items[0].titulo === 'SET VINOTINTO', 'pedir el conjunto vinotinto encuentra el set vinotinto');
+  const conjG2 = await buscarEnTienda(cfg, { texto: 'conjuntos', anuncio: anuncioG2 });
+  ok(conjG2.items[0].marca === 'Diana Buelvas' && conjG2.items.length === 2 && conjG2.marca === null,
+     'quien llego por un anuncio de tienda ve primero las piezas de ese anuncio, sin que se escondan las demas');
+  const conjSin = await buscarEnTienda(cfg, { texto: 'conjuntos' });
+  ok(conjSin.items[0].marca === 'Santo Azul', 'y quien no llego por ese anuncio las ve en el orden de siempre');
+  const noHay = await buscarEnTienda(cfg, { texto: 'conjunto cafetero de lana merino' , color: 'fucsia' });
+  ok(noHay.items.length === 0 && /No le digas que no está en la web/.test(noHay.texto) && /confirma a cuál se refiere/.test(noHay.texto),
+     'cuando no encuentra, no afirma que la pieza no existe: pide confirmar cual es');
+
+  console.log('\nCaso 05: enlaces mas cortos');
+  const link = linkDe('casaprecis.com', 'llavero-flor-campana', { campaign: 'pris-whatsapp' });
+  ok(link === 'https://casaprecis.com/products/llavero-flor-campana?utm_source=whatsapp&utm_medium=asistente&utm_campaign=pris-whatsapp',
+     'el enlace conserva de donde vino la visita y ya no repite el nombre de la pieza');
+  ok(link.length <= 125, 'y queda unos cincuenta caracteres mas corto que antes');
+  ok(/Son máximo tres/.test(r9.texto) && /espera a que la persona te diga cuál/.test(r9.texto), 'al asistente se le pide esperar la reaccion antes de mostrar mas');
+  ok(/quiere comprar por aquí/.test(r9.texto), 'y no mandar a la tienda a quien quiere comprar por el chat (caso 02)');
+
+  console.log(fallos ? `\n${fallos} FALLAS\n` : '\nTodo pasa.\n');
+  process.exit(fallos ? 1 : 0);
+})().catch(e => { console.error('La prueba revento:', e); process.exit(1); });
+

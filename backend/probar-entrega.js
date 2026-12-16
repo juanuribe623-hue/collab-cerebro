@@ -21,6 +21,8 @@ process.env.WHATSAPP_TOKEN       = 'token-de-mentira';
 process.env.WHATSAPP_PHONE_ID    = '100200300';
 process.env.CLAUDE_API_KEY       = 'llave-de-mentira';
 process.env.WHATSAPP_REINTENTO_MS = '60';
+process.env.WHATSAPP_AGRUPAR_MS   = '0';   /* la espera para juntar mensajes se prueba aparte, abajo */
+delete process.env.WHATSAPP_SEGUIMIENTO;
 delete process.env.WHATSAPP_TPL_SALUDO;
 
 const path = require('path');
@@ -33,7 +35,11 @@ const BASE = { wa_config: [], wa_chats: [], wa_mensajes: [], wa_origenes: [], wa
 let sinTablaAnuncios = false;
 let faltanColumnas = false;
 const NUEVAS = { wa_mensajes: ['wamid', 'estado', 'falla_codigo', 'falla_motivo', 'plantilla'], wa_chats: ['wa_user_id'] };
-let reloj = Date.parse('2026-12-15T15:00:00Z'), sec = 0;
+/* Una hora antes de ahora, no una fecha fija. Con la fecha fija (15 de
+   diciembre de 2026) las pruebas del reintento pasaban ese dia y fallaban al
+   siguiente: los mensajes quedaban por fuera de las 24 horas de WhatsApp y el
+   asistente, con razon, ya no reintentaba. */
+let reloj = Date.now() - 3600 * 1000, sec = 0;
 const ahoraIso = () => new Date(reloj + (++sec)).toISOString();
 const uuid = () => { const n = String(++sec).padStart(12, '0'); return `00000000-0000-4000-8000-${n}`; };
 const faltaAlguna = (tabla, llaves) => faltanColumnas && llaves.some(k => (NUEVAS[tabla] || []).includes(k));
@@ -113,7 +119,12 @@ global.fetch = async (url, opts) => {
     if (modelo.demora) await dormir(modelo.demora);
     if (modelo.falla) return respuesta(400, modelo.falla);
     const ult = cuerpo.messages[cuerpo.messages.length - 1].content;
-    return respuesta(200, { stop_reason: 'end_turn', content: [{ type: 'text', text: modelo.texto || `Respuesta ${n} a: ${ult}` }] });
+    /* Para probar el camino de la busqueda: la primera vez pide buscar, y
+       cuando ya le llego el resultado, contesta. */
+    if (modelo.busca && typeof ult === 'string') {
+      return respuesta(200, { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu_' + n, name: 'buscar_producto', input: modelo.busca }] });
+    }
+    return respuesta(200, { stop_reason: 'end_turn', content: [{ type: 'text', text: modelo.texto || `Respuesta ${n} a: ${typeof ult === 'string' ? ult : 'la busqueda'}` }] });
   }
   if (String(url).includes('graph.facebook.com')) {
     if (meta.demora) await dormir(meta.demora);
@@ -416,6 +427,163 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   limpiar();
   await atender(entrante('Hola'));
   ok(!/DE DÓNDE VIENE/.test(MODELO[0].system) && (await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0])) === null, 'quien no llego por un anuncio no tiene nada de esto');
+
+  /* ---------------------------------------------------------------- */
+  /* Primera revision de conversaciones de Casa Precis, 16 dic 2026.    */
+  /* ---------------------------------------------------------------- */
+  console.log('\nCaso 07: dos mensajes seguidos, una sola respuesta');
+  limpiar(); process.env.WHATSAPP_AGRUPAR_MS = '120';
+  ok(T.esperaParaAgrupar() === 120, 'la espera para juntar mensajes se puede configurar');
+  const g1 = atender(entrante('Hola, vi los tres looks de la tienda de Cartagena y quiero preguntar por uno.'));
+  await dormir(50);
+  const g2 = atender(entrante('Increíbles'));
+  await Promise.all([g1, g2]);
+  ok(MODELO.length === 1 && ENVIOS.length === 1, 'la clienta que escribe "vi los tres looks" y luego "Increíbles" recibe una sola respuesta');
+  const vistoPorElModelo = MODELO[0].messages.map(m => m.content).join(' | ');
+  ok(/tres looks/.test(vistoPorElModelo) && /Increíbles/.test(vistoPorElModelo), 'y esa respuesta se pensó con los dos mensajes');
+
+  limpiar();
+  const h1 = atender(entrante('uno')); await dormir(60);
+  const h2 = atender(entrante('dos')); await dormir(100);
+  const h3 = atender(entrante('tres'));
+  await Promise.all([h1, h2, h3]);
+  ok(ENVIOS.length === 1 && /tres/.test(MODELO[MODELO.length - 1].messages.map(m => m.content).join(' ')), 'si sigue escribiendo se le espera un poco mas, y se le contesta todo junto');
+
+  limpiar();
+  const j1 = atender(entrante('Hola'));
+  await dormir(40); BASE.wa_chats[0].tomado = true;
+  await j1;
+  ok(ENVIOS.length === 0 && MODELO.length === 0, 'si una persona toma el chat durante la espera, el asistente ni siquiera piensa');
+
+  limpiar();
+  let guardado = 0;
+  const k1 = callar((m, alGuardar) => T.atenderMensaje(EMPRESA, valor(), m, alGuardar))(entrante('Hola, vi los tres looks'), () => { guardado = MODELO.length + 1; });
+  await dormir(30);
+  ok(guardado === 1 && mensajes('cliente').length === 1 && ENVIOS.length === 0, 'el webhook puede seguir con el siguiente mensaje apenas el primero queda guardado, sin esperar la respuesta');
+  await atender(entrante('Increíbles')); await k1;
+  ok(ENVIOS.length === 1 && MODELO.length === 1, 'asi dos mensajes que Meta manda juntos en una sola llamada tambien reciben una sola respuesta');
+
+  limpiar(); process.env.WHATSAPP_AGRUPAR_MS = '0';
+  ok(T.esperaParaAgrupar() === 0, 'con 0 la espera queda apagada');
+  delete process.env.WHATSAPP_AGRUPAR_MS;
+  ok(T.esperaParaAgrupar() === 6000, 'y si nadie la configura son seis segundos');
+  process.env.WHATSAPP_AGRUPAR_MS = '0';
+
+  /* ---------------------------------------------------------------- */
+  console.log('\nCaso 09: del anuncio de Flor de Mayo no salen piezas de otra marca');
+  const cat = require('./routes/_catalogo')._test;
+  const pieza = (handle, title, vendor, tags) => cat.normalizar({
+    handle, title, vendor, tags, published_at: '2026-12-01', images: [{ src: `https://cdn.shopify.com/${handle}.jpg` }],
+    options: [{ name: 'Color' }, { name: 'Talla' }], variants: [{ option1: 'verde', option2: 'unica', price: '200000', available: true }] });
+  cat.ponerCatalogo('tienda-de-prueba.com', [
+    pieza('anillo-flor', 'ANILLO FLOR', 'Sol de Flor', ['anillos']),
+    pieza('llavero-flor-campana', 'LLAVERO FLOR CAMPANA', 'Sol de Flor', ['llaveros']),
+    pieza('pareo-flor-amazona', 'PAREO FLOR AMAZONA', 'Flor Amazona', ['pareos']),
+    pieza('pantalon-vexillaria', 'PANTALÓN VEXILLARIA BLOCK PRINT', 'Manuela Cabrales', ['pantalones']),
+    pieza('chal-heliconia', 'CHAL DE LANA HELICONIA', 'Manuela Cabrales', ['chales']),
+  ]);
+  const MC = '120252113116850615';
+  const deManuela = texto => entrante(texto, { referral: {
+    source_type: 'ad', source_id: MC, headline: 'Manuela Cabrales en la Calle 79',
+    body: 'Flor de Mayo, la nueva colección de Manuela Cabrales, ya está en Casa Precis.' } });
+  const conCatalogo = () => {
+    limpiar();
+    BASE.wa_config[0].catalogo = { shopify: 'tienda-de-prueba.com' };
+    BASE.wa_anuncios.push({ company_id: EMPRESA, anuncio_id: MC, tipo: 'ad', nombre: 'Manuela Cabrales, Flor de Mayo (campaña aparte)', tienda: 'Calle 79',
+                            muestra: 'Colección Flor de Mayo de Manuela Cabrales: conjunto verde, conjunto azul, chal gris con hojas' });
+  };
+  const fotos = () => ENVIOS.filter(e => e.type === 'image').map(e => e.image.caption);
+
+  conCatalogo(); modelo.busca = { que: 'Flor de Mayo' }; modelo.texto = 'Mira estas piezas de la colección, ¿cuál te gustó?';
+  await atender(deManuela('Hola, vi la colección de Manuela Cabrales y quiero saber qué piezas tienen.'));
+  ok(fotos().length === 2 && fotos().every(f => /Manuela Cabrales/.test(f)), 'las fotos que le llegan son de Manuela Cabrales');
+  ok(!fotos().some(f => /Sol de Flor|Flor Amazona/.test(f)), 'y no le llega el llavero ni el anillo de Sol de Flor');
+  const resultado = JSON.stringify(MODELO[1].messages[MODELO[1].messages.length - 1].content);
+  ok(/llegó por el anuncio de Manuela Cabrales/.test(resultado) && /dentro de Manuela Cabrales/.test(resultado), 'al asistente se le dice que la busqueda se quedo en esa marca');
+  ok(!/utm_content|utm_term/.test(fotos().join(' ')), 'y los enlaces de las fotos ya van cortos');
+
+  conCatalogo(); modelo.busca = { que: 'anillo', otras_marcas: true }; modelo.texto = 'Claro, mira este.';
+  await atender(deManuela('¿Y tienen anillos de otras marcas?'));
+  ok(fotos().some(f => /Sol de Flor/.test(f)), 'si la persona pide otras marcas, ahi si se le muestran');
+
+  conCatalogo(); modelo.busca = { que: 'Flor de Mayo' };
+  await atender(deManuela('Hola'));
+  await atender(entrante('¿cuánto vale el chal?'));
+  ok(fotos().every(f => /Manuela Cabrales/.test(f)), 'en el segundo mensaje, que ya no trae el anuncio, sigue buscando dentro de la marca');
+
+  conCatalogo();
+  await atender(deManuela('Hola'));
+  const sys = MODELO[0].system;
+  ok(/TU PRIMER MENSAJE ES CORTO/.test(sys) && /Nunca la copies ni la enumeres completa/.test(sys), 'caso 06: se le pide un saludo corto y no enumerar las piezas del anuncio');
+  ok(/crúzalo primero con las piezas del anuncio/.test(sys), 'caso 01: lo que el cliente describe mal se cruza con las piezas del anuncio');
+  ok(/No le ofrezcas piezas de otras marcas/.test(sys), 'caso 09: la conversacion se queda en la marca anunciada');
+  ok(/no quiere decir que la persona esté en esa ciudad/.test(sys), 'caso 02: no se asume en que ciudad esta');
+  ok(!/Manuela Cabrales, Flor de Mayo \(campaña aparte\)/.test(sys), 'el nombre interno del anuncio no entra al texto que lee el asistente');
+  ok(!/—|–/.test(sys.slice(sys.indexOf('DE DÓNDE VIENE'))), 'y nada de eso lleva guion largo');
+
+  limpiar(); BASE.wa_config[0].catalogo = { shopify: 'tienda-de-prueba.com' };
+  modelo.busca = { que: 'Flor de Mayo' };
+  await atender(entrante('Hola, busco algo de flor de mayo'));
+  ok(fotos().length === 3, 'quien no llego por un anuncio sigue buscando en toda la tienda');
+
+  /* ---------------------------------------------------------------- */
+  console.log('\nSeguimiento a quien dejo de responder (viene apagado)');
+  ok(T.seguimientoActivo({}) === false && T.seguimientoActivo({ WHATSAPP_SEGUIMIENTO: '0' }) === false && T.seguimientoActivo({ WHATSAPP_SEGUIMIENTO: '1' }) === true,
+     'solo se prende con WHATSAPP_SEGUIMIENTO=1');
+  const CFG = { activo: true, nombre_bot: 'Pris', nombre_humano: 'Gabi', horario: { modo: 'siempre' } };
+  const CHAT = { tomado: false, silencio_hasta: null, escalado_hasta: null };
+  const mediodia = new Date('2026-12-17T17:00:00Z');   /* 12 m. en Bogota */
+  const hace = m => new Date(mediodia.getTime() - m * 60000).toISOString();
+  const cli = (texto, m) => ({ de: 'cliente', tipo: 'text', texto, ts: hace(m) });
+  const bot = (texto, m, tipo = 'text') => ({ de: 'bot', tipo, texto, ts: hace(m) });
+  const [S1, S2] = T.SEGUIMIENTOS;
+  const delAnuncioSolo = m => [cli('Hola, vi los tres looks y quiero preguntar por uno.', m + 1), bot('¡Hola! Soy Pris. ¿Cuál de los looks te gustó?', m)];
+  const toca = (hist, cuando = mediodia, chat = CHAT, cfg = CFG) => T.seguimientoQueToca(cfg, chat, hist, cuando);
+
+  ok(toca(delAnuncioSolo(10)) === null, 'a los 10 minutos todavia no');
+  ok(toca(delAnuncioSolo(30)).texto === S1 && toca(delAnuncioSolo(30)).numero === 1, 'a los 30 minutos sin respuesta va el primero, ofreciendo las fotos');
+  ok(toca(delAnuncioSolo(300)) === null, 'si ya pasaron cinco horas, el primero no se manda a destiempo');
+  ok(toca([...delAnuncioSolo(30), bot('*VESTIDO*\nBianco', 29, 'image')]).texto === S2, 'a quien ya le llegaron fotos no se le ofrecen fotos: se le pregunta cual le gusto');
+  ok(toca([cli('Hola', 31), bot('Estamos en la Calle 79A # 8-45, abrimos hasta las 7.', 30)]) === null, 'si el asistente no dejo ninguna pregunta abierta, no hay seguimiento');
+  ok(toca([...delAnuncioSolo(30), { de: 'humano', tipo: 'text', texto: 'Hola, te habla Gabi', ts: hace(5) }]) === null, 'si escribio una persona del equipo, no');
+  ok(toca(delAnuncioSolo(30), mediodia, { ...CHAT, tomado: true }) === null, 'si el chat esta tomado, no');
+  ok(toca(delAnuncioSolo(30), mediodia, { ...CHAT, escalado_hasta: new Date(mediodia.getTime() + 3600000).toISOString() }) === null, 'si el asistente lo paso a una persona, no');
+  ok(toca(delAnuncioSolo(30), mediodia, CHAT, { ...CFG, activo: false }) === null, 'si el asistente esta apagado, no');
+  ok(toca([cli('No gracias, muy caro', 31), bot('Entiendo. ¿Quieres ver otras opciones?', 30)]) === null, 'si la persona dijo que no, no se le insiste');
+  ok(toca([cli('Gracias', 31), bot('Con gusto. ¿Te ayudo con algo más?', 30)]) === null, 'si solo dio las gracias, tampoco');
+  ok(toca([cli('Hi, I saw your ad and I have a question.', 31), bot('Hi! I am Pris. Which piece did you like?', 30)]) === null, 'a quien escribe en ingles no se le manda un texto en español');
+  const noche = new Date('2026-12-17T03:30:00Z');   /* 10:30 p. m. en Bogota */
+  const deNoche = [{ de: 'cliente', tipo: 'text', texto: 'Hola, vi los looks', ts: new Date(noche.getTime() - 31 * 60000).toISOString() },
+                   { de: 'bot', tipo: 'text', texto: '¿Cuál te gustó?', ts: new Date(noche.getTime() - 30 * 60000).toISOString() }];
+  ok(toca(deNoche, noche) === null, 'de noche no se le escribe a nadie');
+
+  const conUno = m => [cli('Hola, vi los tres looks y quiero preguntar por uno.', m + 30), bot('¿Cuál de los looks te gustó?', m + 29), bot(S1, m)];
+  ok(toca(conUno(200)) === null, 'quien solo mando el mensaje del anuncio recibe un seguimiento, no dos');
+  const interesada = m => [cli('Hola, vi los tres looks', m + 32), cli('Increíbles', m + 31), bot('¿Cuál de los looks te gustó?', m + 30), bot(S1, m)];
+  ok(toca(interesada(60)) === null, 'el segundo no sale una hora despues del primero');
+  ok(toca(interesada(185)).texto === S2 && toca(interesada(185)).numero === 2, 'a quien mostro interes le llega el segundo pasadas las tres horas y media');
+  ok(toca([...interesada(185), bot(S2, 1)]) === null, 'y despues del segundo no hay un tercero');
+  ok(toca([...interesada(185), cli('El rosado', 1)]) === null, 'si la persona responde, ya no es seguimiento: es conversacion');
+  ok(toca([cli('Hola, vi los looks', 23 * 60 + 40), cli('Increíbles', 23 * 60 + 35), bot('¿Cuál te gustó?', 23 * 60 + 30), bot(S1, 23 * 60 + 5)], mediodia) === null,
+     'cuando van a cumplirse las 24 horas de WhatsApp ya no se escribe');
+  ok(!/—|–/.test(S1 + S2) && !/sin intereses/i.test(S1 + S2), 'los dos textos van sin guion largo');
+
+  /* El barrido completo, con la base de mentira. */
+  limpiar();
+  await atender(entrante('Hola, vi los tres looks y quiero preguntar por uno.'));
+  BASE.wa_mensajes.forEach(m => { m.ts = new Date(mediodia.getTime() - 30 * 60000 + (m.de === 'bot' ? 1000 : 0)).toISOString(); });
+  BASE.wa_mensajes.filter(m => m.de === 'bot')[0].texto = '¡Hola! Soy Pris. ¿Cuál de los looks te gustó?';
+  BASE.wa_chats[0].ultimo_ts = new Date(mediodia.getTime() - 30 * 60000).toISOString();
+  const antesDe = ENVIOS.length;
+  const n1 = await callar(T.barrerSeguimientos)(mediodia);
+  ok(n1 === 1 && ENVIOS.length === antesDe + 1 && ENVIOS[ENVIOS.length - 1].text.body === S1, 'el barrido le manda el primer seguimiento');
+  ok(mensajes('bot').some(m => m.texto === S1), 'y queda guardado en la conversacion para que el equipo lo vea');
+  /* La base de mentira fecha lo que guarda con su propio reloj: se pone en la hora de la prueba. */
+  mensajes('bot').find(m => m.texto === S1).ts = mediodia.toISOString();
+  const n2 = await callar(T.barrerSeguimientos)(mediodia);
+  ok(n2 === 0 && ENVIOS.length === antesDe + 1, 'volver a barrer no lo repite');
+  BASE.wa_chats[0].tomado = true;
+  ok((await callar(T.barrerSeguimientos)(new Date(mediodia.getTime() + 4 * 3600000))) === 0, 'y un chat tomado por una persona no recibe nada');
 
   console.log(fallos ? `\n${fallos} prueba(s) fallaron.\n` : '\nTodo en orden.\n');
   process.exit(fallos ? 1 : 0);

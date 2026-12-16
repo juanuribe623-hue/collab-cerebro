@@ -89,6 +89,18 @@ function textoDeOrigen(origen) {
     'de cero ni le preguntes en qué le puedes ayudar: retoma eso de una y sé',
     'concreta. Lo que tienes que lograr es que pase por la tienda, no que se',
     'ponga a explorar el catálogo.',
+    /* Ajustes del 16 de diciembre de 2026, de la primera revision de
+       conversaciones que hizo Casa Precis. */
+    'TU PRIMER MENSAJE ES CORTO: máximo dos párrafos breves y UNA sola pregunta concreta.',
+    origen.muestra
+      ? 'La lista de piezas del anuncio es para que TÚ sepas de qué habla la persona. Nunca la copies ni la enumeres completa. Si hace falta ayudarle a ubicarse, nombra máximo tres, descritas como se ven ("el conjunto vinotinto", "el vestido de flecos").'
+      : null,
+    'Si describe algo con otras palabras o con un error de escritura ("conjunto cafetero", "el pantalón a rallas"), crúzalo primero con las piezas del anuncio: lo más probable es que hable de una de ellas. Si no estás segura de cuál, pregúntale antes de buscar y antes de decirle que no está.',
+    'Si el anuncio es de una marca o de una colección puntual, la conversación es sobre esa marca. No le ofrezcas piezas de otras marcas, salvo que ella las pida o te diga que sí quiere ver alternativas.',
+    'Lo que la persona te pida de forma explícita manda sobre el anuncio: si quiere otra cosa, ayúdale con eso.',
+    origen.tienda
+      ? `Que el anuncio sea de la tienda ${origen.tienda} no quiere decir que la persona esté en esa ciudad. Si para ayudarle necesitas saber dónde está, pregúntale. No mezcles piezas de otras sedes sin decirle en cuál está cada una.`
+      : null,
     /* El 15 de diciembre de 2026 la gente llegaba del anuncio preguntando
        "¿está disponible?" y nadie sabia de cual pieza hablaba. */
     origen.muestra
@@ -373,14 +385,16 @@ const HERRAMIENTA_CATALOGO = {
     'No necesitas saber talla ni presupuesto para buscar: busca con lo que tengas y ' +
     'afina después con lo que el cliente te responda. ' +
     'Si el cliente dijo una talla, pásala en el campo talla: es la única forma de ' +
-    'que la búsqueda priorice lo que de verdad le sirve.',
+    'que la búsqueda priorice lo que de verdad le sirve. ' +
+    'Si la persona llegó por el anuncio de una marca, la búsqueda se queda dentro de esa marca.',
   input_schema: {
     type: 'object',
     properties: {
-      que:        { type: 'string', description: 'Lo que busca, en las palabras del cliente: "vestido de fiesta", "sets urbanos", "zapatos negros", "aretes"' },
+      que:        { type: 'string', description: 'Lo que busca, con las palabras de una tienda y ya sin errores de escritura: "vestido de fiesta", "set vinotinto", "zapatos negros", "aretes". Si escribió "psnton a rallas", tú buscas "pantalón de rayas"' },
       talla:      { type: 'string', description: 'Solo si la dijo: S, M, L, XS, 38, unica' },
       color:      { type: 'string', description: 'Solo si lo dijo' },
       precio_max: { type: 'number', description: 'Presupuesto maximo en pesos, solo si lo dijo' },
+      otras_marcas: { type: 'boolean', description: 'Ponlo en true SOLO si la persona llegó por el anuncio de una marca y pidió ver otras marcas, o aceptó que le muestres alternativas. Si no, no lo mandes' },
     },
     required: ['que'],
   },
@@ -490,6 +504,9 @@ async function correrAsistente(cfg, historialCompleto, origen) {
         try {
           const r = await catalogo.buscarEnTienda(cfg.catalogo, {
             texto: inp.que, talla, color: inp.color, precioMax: inp.precio_max,
+            /* De cual anuncio llego, para no salirse de la marca anunciada. */
+            anuncio: origen && origen.tipo ? origen : null,
+            fueraDelAnuncio: inp.otras_marcas === true,
           });
           /* Sin esta linea no hay forma de saber, mirando el log, si el
              asistente busco o solo dijo que iba a buscar. */
@@ -497,6 +514,8 @@ async function correrAsistente(cfg, historialCompleto, origen) {
             (talla ? ` talla ${talla}` : '') +
             (inp.color ? ` ${inp.color}` : '') +
             (inp.precio_max ? ` hasta ${inp.precio_max}` : '') +
+            (r.marca ? ` solo ${r.marca}` : '') +
+            (inp.otras_marcas === true ? ' (pidio otras marcas)' : '') +
             ` -> ${r.items.length} resultado(s)`);
           /* Solo se envian fotos de la ultima busqueda que trajo algo: si el
              modelo busca otra vez y no encuentra, no mandamos fotos viejas. */
@@ -832,6 +851,9 @@ async function origenParaElAsistente(companyId, chat, origen) {
     if (!origen && !(a.en && Date.now() - new Date(a.en).getTime() < ORIGEN_VIGENTE_MS)) return null;
     return {
       tipo: a.tipo,
+      /* Como le dice el equipo: ahi suele ir la marca ("Manuela Cabrales,
+         Flor de Mayo"). No entra al prompt, sirve para saber de que marca es. */
+      nombre: textoDeAnuncio(a.nombre),
       titular: (origen && origen.titular) || textoDeAnuncio(a.titular),
       cuerpo:  (origen && origen.cuerpo)  || textoDeAnuncio(a.cuerpo),
       tienda:  textoDeAnuncio(a.tienda),
@@ -940,9 +962,140 @@ async function reintentar(companyId, chatId) {
     if (!ult || ult.de !== 'cliente' || razonParaCallar(cfg, chat) || !dentroDeVentana(ult.ts)) {
       return olvidarFallo(chatId);
     }
-    const r = await responderConTurno(cfg, chat, null);
+    const r = await responderConTurno(cfg, chat, null, { sinEspera: true });
     if (r && r.respuesta) console.log('[wa] el asistente se recupero y respondio, chat', chatId);
   } catch (e) { console.error('[wa reintento]', e.message); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Seguimiento a quien dejo de responder                                */
+/* ------------------------------------------------------------------ */
+/* Pedido por Casa Precis el 16 de diciembre de 2026: de veinte personas que
+   llegaron por pauta, siete mandaron el mensaje del anuncio y no volvieron a
+   escribir. La propuesta de ellos: un mensaje a los 20 o 30 minutos y, solo si
+   hubo interes claro, otro a las 3 o 4 horas.
+
+   VIENE APAGADO. Se prende con WHATSAPP_SEGUIMIENTO=1, cuando Casa Precis de
+   el visto bueno: es el asistente escribiendole a alguien que no le ha
+   contestado, y eso se decide, no se estrena por accidente.
+
+   No guarda nada nuevo en la base. Cuantos seguimientos van se sabe leyendo
+   la conversacion, asi que un reinicio del servidor no repite ninguno.
+
+   Cuando NO se escribe:
+     - una persona del equipo tomo el chat, escribio, o el asistente lo paso;
+     - el cliente respondio (ahi ya hay conversacion, no seguimiento);
+     - lo ultimo que dijo el asistente no era una pregunta: no dejo nada abierto;
+     - el cliente se despidio o dijo que no le interesa;
+     - es de noche, o ya paso tanto rato que el mensaje llegaria a destiempo;
+     - van a cumplirse las 24 horas en que WhatsApp deja escribir;
+     - el cliente escribe en ingles (los textos aprobados estan en español). */
+const seguimientoActivo = (env = process.env) => env.WHATSAPP_SEGUIMIENTO === '1';
+const minutosDe = (nombre, porDefecto) => {
+  const n = Number(process.env[nombre]);
+  return Number.isFinite(n) && n > 0 ? n : porDefecto;
+};
+const SEGUIMIENTOS = [
+  'Si quieres, te puedo compartir las fotos de las piezas por acá para que las veas con más detalle.',
+  'Si alguna te gustó, con mucho gusto te ayudo a confirmar tallas, precios y disponibilidad.',
+];
+const esSeguimiento = m => Boolean(m && m.de === 'bot' && SEGUIMIENTOS.includes(m.texto));
+const SE_DESPIDIO = /\b(no,? gracias|no me interesa|no estoy interesad[ao]|ya no|no quiero|no m[aá]s|deja de escribir|no me escriba[ns]?|muy car[oa]s?|car[ií]sim[oa]s?|chao|adi[oó]s|hasta luego|feliz (d[ií]a|tarde|noche))\b/i;
+const SOLO_GRACIAS = /^\s*(ok|okay|listo|vale|bueno|perfecto|gracias|muchas gracias|mil gracias|ok,? gracias|listo,? gracias|👍|🙏)[\s.!]*$/i;
+const pareceIngles = t => /\b(the|you|your|hi|hello|what|how|price|please|thanks|thank|have|where|store)\b/i.test(String(t || '')) &&
+                          !/[áéíóúñ¿¡]|\b(que|hola|gracias|tienen|precio|quiero|talla)\b/i.test(String(t || ''));
+const horaEnBogota = d => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Bogota', hour: 'numeric', hourCycle: 'h23' }).format(d));
+
+/**
+ * Que seguimiento le toca a esta conversacion ahora mismo. null si ninguno.
+ * Separada del envio para poder probarla sin base, sin reloj y sin WhatsApp.
+ */
+function seguimientoQueToca(cfg, chat, historial, ahora = new Date()) {
+  if (razonParaCallar(cfg, chat, ahora)) return null;
+  const hora = horaEnBogota(ahora);
+  if (hora < 8 || hora >= 20) return null;
+
+  const msgs = (historial || []).filter(m => m.tipo !== 'nota');
+  const ultimo = msgs[msgs.length - 1];
+  if (!ultimo || ultimo.de !== 'bot') return null;
+  let iCliente = -1;
+  msgs.forEach((m, i) => { if (m.de === 'cliente') iCliente = i; });
+  if (iCliente < 0) return null;
+  const cliente = msgs[iCliente];
+  const despues = msgs.slice(iCliente + 1);
+  if (despues.some(m => m.de !== 'bot')) return null;            /* escribio una persona */
+
+  const t = ahora.getTime();
+  const min = ts => (t - new Date(ts).getTime()) / 60000;
+  if (min(cliente.ts) > 23 * 60) return null;                    /* se va a cerrar la ventana de WhatsApp */
+  if (SE_DESPIDIO.test(cliente.texto || '') || SOLO_GRACIAS.test(cliente.texto || '')) return null;
+  if (pareceIngles(cliente.texto)) return null;
+
+  const propios = despues.filter(m => !esSeguimiento(m));
+  const dijo = propios.filter(m => (m.tipo || 'text') === 'text');
+  if (!dijo.length || !dijo.some(m => /\?/.test(m.texto || ''))) return null;   /* no quedo ninguna pregunta abierta */
+  const ultimoPropio = propios[propios.length - 1];
+  const hechos = despues.filter(esSeguimiento);
+  const yaVioFotos = msgs.some(m => m.de === 'bot' && m.tipo === 'image');
+  const espera1 = minutosDe('WHATSAPP_SEGUIMIENTO_1_MIN', 25);
+  const espera2 = minutosDe('WHATSAPP_SEGUIMIENTO_2_MIN', 210);
+  const pasaron = min(ultimoPropio.ts);
+
+  if (hechos.length === 0) {
+    /* Si ya paso mucho mas de la cuenta (era de noche, el servidor estuvo
+       caido), el primero ya no se manda: llegaria fuera de contexto. */
+    if (pasaron < espera1 || pasaron > Math.max(120, espera1 * 2)) return null;
+    /* A quien ya le llegaron fotos no se le ofrecen fotos: se le pregunta. */
+    return { numero: 1, texto: yaVioFotos ? SEGUIMIENTOS[1] : SEGUIMIENTOS[0] };
+  }
+  if (hechos.length === 1 && hechos[0].texto === SEGUIMIENTOS[0]) {
+    /* El segundo es solo para quien mostro interes: escribio algo suyo ademas
+       del mensaje que trae armado el anuncio. */
+    const escritos = msgs.filter(m => m.de === 'cliente').length;
+    if (escritos < 2) return null;
+    if (pasaron < espera2 || pasaron > espera2 + 120) return null;
+    return { numero: 2, texto: SEGUIMIENTOS[1] };
+  }
+  return null;
+}
+
+let barriendo = false;
+const seguimientoFallido = new Set();   /* chats donde WhatsApp no dejo enviar: no se insiste */
+
+async function barrerSeguimientos(ahora = new Date()) {
+  if (barriendo) return 0;
+  barriendo = true;
+  let enviados = 0;
+  try {
+    const { data, error } = await supabase.from('wa_chats').select('*')
+      .eq('tomado', false).order('ultimo_ts', { ascending: false }).limit(60);
+    if (error) return 0;
+    const cfgs = new Map();
+    for (const chat of data || []) {
+      if (!chat.ultimo_ts || ahora.getTime() - new Date(chat.ultimo_ts).getTime() > 8 * 3600 * 1000) continue;
+      if (pensando.has(chat.id) || seguimientoFallido.has(chat.id)) continue;
+      if (!cfgs.has(chat.company_id)) cfgs.set(chat.company_id, await leerConfig(chat.company_id));
+      const cfg = cfgs.get(chat.company_id);
+      const toca = seguimientoQueToca(cfg, chat, await historialDe(chat.id), ahora);
+      if (!toca) continue;
+      /* Igual que con las respuestas: se mira otra vez justo antes de enviar. */
+      if (pensando.has(chat.id) || await alguienTomoElChat(chat.id)) continue;
+      const env = await enviarWhatsApp(chat.telefono, toca.texto);
+      if (!env.ok) {
+        seguimientoFallido.add(chat.id);
+        console.warn(`[wa seguimiento] no se pudo enviar al chat ${chat.id}: ${env.error}`);
+        continue;
+      }
+      await agregarMensaje(chat, 'bot', { texto: toca.texto, wamid: env.wamid });
+      console.log(`[wa seguimiento] ${toca.numero} de 2 enviado, chat ${chat.id}`);
+      enviados++;
+    }
+  } catch (e) {
+    console.error('[wa seguimiento]', e.message);
+  } finally {
+    barriendo = false;
+  }
+  return enviados;
 }
 
 /* ------------------------------------------------------------------ */
@@ -975,11 +1128,33 @@ function conLoPendienteAlFinal(historial, leidoHasta) {
   return [...historial.filter(m => !nuevos.includes(m)), ...nuevos];
 }
 
-async function responderConTurno(cfg, chat, origen) {
+/* Una espera corta antes de contestar, para juntar los mensajes seguidos.
+   El turno de arriba junta lo que llega mientras el asistente piensa, pero el
+   16 de diciembre de 2026 una clienta escribio "vi los tres looks" y, unos
+   segundos despues, "Increíbles": la primera respuesta ya habia salido y
+   recibio dos preguntas casi iguales. Nadie contesta un WhatsApp al segundo;
+   esperar un momento deja que la persona termine la idea.
+   Se cambia con WHATSAPP_AGRUPAR_MS (0 la apaga). Si la persona sigue
+   escribiendo durante la espera, se espera otra vez, hasta tres veces. */
+const esperaParaAgrupar = () => {
+  const crudo = process.env.WHATSAPP_AGRUPAR_MS;
+  const n = Number(crudo);
+  return crudo !== undefined && crudo !== '' && Number.isFinite(n) && n >= 0 ? Math.min(n, 20000) : 6000;
+};
+const dormir = ms => new Promise(r => setTimeout(r, ms));
+
+async function responderConTurno(cfg, chat, origen, { sinEspera } = {}) {
   const turno = { llegoOtro: false };
   pensando.set(chat.id, turno);
   try {
-    let r = null, escalado = false, descartes = 0, respuestas = 0, leidoHasta = null, releer = false;
+    const espera = sinEspera ? 0 : esperaParaAgrupar();
+    for (let i = 0; espera > 0 && i < 3; i++) {
+      turno.llegoOtro = false;
+      await dormir(espera);
+      if (!turno.llegoOtro) break;
+    }
+    /* Si hubo espera, el chat se relee: en ese rato pudo entrar una persona. */
+    let r = null, escalado = false, descartes = 0, respuestas = 0, leidoHasta = null, releer = espera > 0;
     for (;;) {
       turno.llegoOtro = false;
       const paso = await responderUnaVez(cfg, chat, origen, turno,
@@ -1082,7 +1257,7 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
   return { chat_id: chat.id, respuesta: texto, escalado: Boolean(salida.escalar), leidoHasta: leido };
 }
 
-async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, origen, userId) {
+async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, origen, userId, alGuardar) {
   const cfg  = await leerConfig(companyId);
   /* Una sola linea que responde las tres preguntas de siempre cuando el bot
      se queda callado: que config cargo (si dice "Asistente" es la empresa
@@ -1110,6 +1285,9 @@ async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, 
   await supabase.from('wa_chats')
     .update({ no_leido: true, ultimo_ts: new Date().toISOString() })
     .eq('id', chat.id);
+  /* El mensaje ya quedo guardado. Quien llama puede seguir con el siguiente
+     sin esperar a que el asistente conteste (ver el webhook). */
+  if (typeof alGuardar === 'function') alGuardar();
 
   const callar = razonParaCallar(cfg, chat);
   if (callar) return { chat_id: chat.id, respuesta: null, motivo: callar };
@@ -1366,7 +1544,7 @@ function remitenteDe(value, msg) {
   return { from: (msg && msg.from) || '', bsuid, perfil };
 }
 
-async function atenderMensaje(companyId, value, msg) {
+async function atenderMensaje(companyId, value, msg, alGuardar) {
   const cont = contenidoDe(msg);
   if (!cont) return;
 
@@ -1392,7 +1570,7 @@ async function atenderMensaje(companyId, value, msg) {
         (origen.anuncio ? ` ${origen.anuncio}` : '') +
         (origen.titular ? ` "${origen.titular}"` : '')
       : ''));
-  const r = await procesarEntrante(companyId, from, cont, perfil, origen, bsuid);
+  const r = await procesarEntrante(companyId, from, cont, perfil, origen, bsuid, alGuardar);
   if (r && r.respuesta) console.log('[wa] respondido ok, chat', r.chat_id);
   else console.log('[wa] SIN RESPUESTA:', (r && r.motivo) || 'sin motivo');
 
@@ -1435,8 +1613,16 @@ router.post('/webhook', async (req, res) => {
         catch (e) { console.error('[wa estado]', e.message); }
       }
       for (const msg of (Array.isArray(value.messages) ? value.messages : [])) {
-        try { await atenderMensaje(companyId, value, msg); }
-        catch (e) { console.error('[wa webhook]', e.message); }
+        /* Se espera a que el mensaje quede GUARDADO, no a que el asistente lo
+           conteste. Si Meta manda dos mensajes de la misma persona en una
+           sola llamada, el segundo tiene que entrar mientras el asistente
+           todavia espera para juntar: si se esperara la respuesta del
+           primero, el segundo recibiria otra respuesta aparte. */
+        await new Promise(sigue => {
+          atenderMensaje(companyId, value, msg, sigue)
+            .catch(e => console.error('[wa webhook]', e.message))
+            .finally(sigue);
+        });
       }
     }
   }
@@ -1940,6 +2126,14 @@ setTimeout(async () => {
   }
 }, 3000).unref();   /* que no sea esto lo que mantenga vivo al proceso */
 
+/* El seguimiento revisa una vez por minuto, y solo si alguien lo prendio. */
+if (seguimientoActivo()) {
+  console.log('[wa seguimiento] PRENDIDO: un mensaje a quien dejo de responder, y maximo dos');
+  setInterval(() => { barrerSeguimientos().catch(e => console.error('[wa seguimiento]', e.message)); }, 60000).unref();
+} else {
+  console.log('[wa seguimiento] apagado (se prende con WHATSAPP_SEGUIMIENTO=1)');
+}
+
 module.exports = router;
 module.exports.procesarEntrante = procesarEntrante;
 
@@ -1955,4 +2149,6 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          enlaceDeMeta, imagenDeMeta, anuncioDelChat, origenParaElAsistente,
                          olvidarAnuncios: () => { anunciosCache.ts = 0; },
                          conTildes, tallaDelMensaje,
+                         seguimientoQueToca, barrerSeguimientos, SEGUIMIENTOS, seguimientoActivo,
+                         esperaParaAgrupar, correrAsistente,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };
