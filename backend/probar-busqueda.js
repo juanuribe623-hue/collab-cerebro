@@ -188,7 +188,12 @@ const primera = [item('VESTIDO NUBE', 'Ette De Oro'), item('VESTIDO BRISA', 'Ett
 const segunda = [item('VESTIDO MESH RAYAS', 'Magdalena 1721'), item('VESTIDO SALINA', 'Bianco')];
 ok(fotosQueVienenAlCaso('Hay dos de Ette De Oro que están en Cartagena.', [...primera, ...segunda], segunda).every(i => i.marca === 'Ette De Oro'),
    'si nombra piezas de una busqueda anterior del mismo turno, salen esas y no las de la ultima');
-ok(fotosQueVienenAlCaso('Mira estas opciones, ¿cuál te gusta?', tres, tres).length === 3, 'si no nombra ninguna, salen las de la ultima busqueda, como antes');
+ok(fotosQueVienenAlCaso('Mira estas opciones, ¿cuál te gusta?', tres, tres).length === 2, 'si no nombra ninguna, salen las de la ultima busqueda, hasta el tope de dos');
+process.env.WHATSAPP_MAX_PIEZAS = '3';
+ok(fotosQueVienenAlCaso('Mira estas opciones, ¿cuál te gusta?', tres, tres).length === 3, 'el tope se puede devolver a tres desde la configuracion');
+ok(fotosQueVienenAlCaso('Mira estas tres que tenemos. Las blusas de Diana Buelvas están las dos en la Calle 79.', tres, tres).length === 3,
+   'si dice "estas tres" y la busqueda trajo tres, salen las tres aunque despues nombre una sola marca');
+delete process.env.WHATSAPP_MAX_PIEZAS;
 ok(fotosQueVienenAlCaso('Te muestro el VESTIDO IKAN.', tres, tres).map(i => i.titulo).join() === 'VESTIDO IKAN', 'tambien sirve nombrarla por su nombre');
 ok(fotosQueVienenAlCaso('No encontré nada así.', [], []).length === 0, 'sin busqueda no hay fotos');
 ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).length === 0, 'una marca de una o dos letras no cuenta como nombrada');
@@ -261,9 +266,13 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
      'si pide algo que la marca no tiene, se le muestra la coleccion y no el anillo de otra marca');
   const fuera = await buscarEnTienda(cfg, { texto: 'anillo', anuncio: anuncioMC, fueraDelAnuncio: true });
   ok(marcas(fuera) === 'Sol de Flor', 'cuando la persona pide otras marcas, se le muestran');
-  const sinPiezas = await buscarEnTienda(cfg, { texto: 'vestido', color: 'dorado', anuncio: anuncioMC });
+  const sinPiezas = await buscarEnTienda(cfg, { texto: 'vestido', precioMax: 1000, anuncio: anuncioMC });
   ok(sinPiezas.items.length === 0 && /No le muestres piezas de otras marcas/.test(sinPiezas.texto) && sinPiezas.marca === 'Manuela Cabrales',
      'si de la marca no hay nada que cumpla, no se rellena con otras marcas');
+  const sinDorado = await buscarEnTienda(cfg, { texto: 'vestido', color: 'dorado', anuncio: anuncioMC });
+  ok(sinDorado.items.length === 0 && /En color dorado no encontré nada/.test(sinDorado.texto) && /otros colores: azul/.test(sinDorado.texto) &&
+     /No le muestres piezas de otras marcas/.test(sinDorado.texto),
+     'y si de la marca no hay en el color que pidio, se le dice en cuales si hay, sin salirse de la marca');
   ok(r9.items.length <= 3 && antes.items.length <= 3, 'nunca salen mas de tres piezas');
 
   /* El mismo 16 de diciembre, a las 5:34 p. m., otra clienta del anuncio de
@@ -282,7 +291,7 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
        `"${pregunta}": salen primero las piezas que se ven en el video, no los tres bolsos mas nuevos`);
   }
   const bolsos = await buscarEnTienda(cfg, { texto: 'bolsos', anuncio: anuncioMC });
-  ok(bolsos.items.length === 3 && bolsos.items.every(i => /SHAQUIRAS/.test(i.titulo)), 'y si lo que pide son bolsos, le salen los bolsos');
+  ok(bolsos.items.length === 2 && bolsos.items.every(i => /SHAQUIRAS/.test(i.titulo)), 'y si lo que pide son bolsos, le salen los bolsos');
   ponerCatalogo('casaprecis.com', tienda);
 
   console.log('\nCaso 01: "conjunto" y "set" son lo mismo');
@@ -293,7 +302,7 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
      'quien llego por un anuncio de tienda ve primero las piezas de ese anuncio, sin que se escondan las demas');
   const conjSin = await buscarEnTienda(cfg, { texto: 'conjuntos' });
   ok(conjSin.items[0].marca === 'Santo Azul', 'y quien no llego por ese anuncio las ve en el orden de siempre');
-  const noHay = await buscarEnTienda(cfg, { texto: 'conjunto cafetero de lana merino' , color: 'fucsia' });
+  const noHay = await buscarEnTienda(cfg, { texto: 'ruana cafetera merino' });
   ok(noHay.items.length === 0 && /No le digas que no está en la web/.test(noHay.texto) && /confirma a cuál se refiere/.test(noHay.texto),
      'cuando no encuentra, no afirma que la pieza no existe: pide confirmar cual es');
 
@@ -302,8 +311,93 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
   ok(link === 'https://casaprecis.com/products/llavero-flor-campana?utm_source=whatsapp&utm_medium=asistente&utm_campaign=pris-whatsapp',
      'el enlace conserva de donde vino la visita y ya no repite el nombre de la pieza');
   ok(link.length <= 125, 'y queda unos cincuenta caracteres mas corto que antes');
-  ok(/Son máximo tres/.test(r9.texto) && /espera a que la persona te diga cuál/.test(r9.texto), 'al asistente se le pide esperar la reaccion antes de mostrar mas');
+  ok(/Son máximo dos/.test(r9.texto) && /espera a que la persona te diga cuál/.test(r9.texto), 'al asistente se le pide esperar la reaccion antes de mostrar mas');
   ok(/quiere comprar por aquí/.test(r9.texto), 'y no mandar a la tienda a quien quiere comprar por el chat (caso 02)');
+
+  /* ---------------------------------------------------------------- */
+  /* 17 de diciembre de 2026: una clienta del anuncio de la Calle 79 pidio
+     "una blusa elegante blanca". Recibio dos blusas azules, dijo "No gracias"
+     y recibio una negra de Cartagena presentada como blanca, mas las dos
+     azules otra vez. */
+  console.log('\n17 de diciembre: "una blusa elegante blanca"');
+  const { leerPedido, colorDe, palabrasPropias, maxPiezas } = _test;
+  const blusa = (n, titulo, marca, color, fecha, sede) => normalizarGQL({
+    handle: 'blusa-' + n, title: titulo, vendor: marca, tags: [/^FALDA/.test(titulo) ? 'faldas' : 'blusas', 'ropa'], publishedAt: fecha,
+    featuredImage: { url: `https://x/b${n}.jpg` },
+    variants: { nodes: [{ id: 'gid://shopify/ProductVariant/' + sede + n, availableForSale: true, price: { amount: '360000.0' },
+      selectedOptions: [{ name: 'Color', value: color }, { name: 'Talla', value: 'M' }] }] },
+  });
+  const blusas = [
+    blusa(1, 'BLUSA EIRA', 'Ángela Jaramillo', 'azul', '2026-12-16', 'C79'),
+    blusa(2, 'BLUSA ELYN DENIM', 'Ángela Jaramillo', 'azul', '2026-12-16', 'C79'),
+    blusa(3, 'BLUSA AETNA', 'Circe', 'negro', '2026-12-15', 'CTG'),
+    blusa(4, 'BLUSA HALO', 'Pequeñas Indulgencias', 'blanco', '2026-12-10', 'CTG'),
+    blusa(5, 'BLUSA LUTECIA', 'Classic & Rebels', 'Blanco', '2026-12-09', 'CTG'),
+    blusa(6, 'BLUSA LUME MANGA CORTA ARGOLLAS', 'Ángela Jaramillo', 'blanco', '2026-12-01', 'C79'),
+    blusa(7, 'FALDA DENIM IVORY', 'Casa Precis', '', '2026-11-01', 'C79'),
+  ];
+  ponerCatalogo('casaprecis.com', blusas);
+  const tit = r => r.items.map(i => i.titulo).join(' · ');
+  /* Estas piezas traen id, asi que la busqueda pregunta en que sede estan.
+     La respuesta es de mentira: una prueba no sale a la red. */
+  const fetchReal = global.fetch;
+  process.env.SHOPIFY_STOREFRONT_TOKEN = 'token-de-prueba';
+  global.fetch = async (_url, opts) => {
+    const ids = JSON.parse(opts.body).variables.ids;
+    return { ok: true, status: 200, json: async () => ({ data: { nodes: ids.map(id => ({ id,
+      storeAvailability: { nodes: [{ available: true, location: { name: /C79/.test(id) ? 'Calle 79' : 'Cartagena' } }] } })) } }) };
+  };
+
+  ok(JSON.stringify(leerPedido('blusa elegante blanca').claves) === '["blusa","elegante"]' && leerPedido('blusa elegante blanca').colores[0].nombre === 'blanco',
+     '"blanca" se entiende como el color blanco y no como una palabra del nombre');
+  ok(colorDe('negras').nombre === 'negro' && colorDe('azules').nombre === 'azul' && colorDe('rosada').nombre === 'rosado' && colorDe('cafetero') === null,
+     'los colores se reconocen en femenino y en plural, y "cafetero" no es un color');
+  ok(leerPedido('aretes de oro').claves.includes('oro') && leerPedido('aretes de oro').colores[0].nombre === 'dorado',
+     'una palabra que es color y tambien otra cosa filtra por color sin salirse del texto');
+
+  const blanca = await buscarEnTienda(cfg, { texto: 'blusa elegante blanca' });
+  ok(blanca.items.length === 2 && blanca.items.every(i => i.colores.join() === 'blanco'), 'pedir una blusa blanca trae solo blusas blancas: ' + tit(blanca));
+  ok(!/EIRA|DENIM|AETNA/.test(tit(blanca)), 'y ya no las azules ni la negra');
+  ok(/\| color blanco/.test(blanca.texto) && /no digas de qué color es/.test(blanca.texto), 'al asistente se le dice de que color es cada pieza');
+  ok(/La tienda no dice si son "elegante"/.test(blanca.texto), 'y que no sabe si son "elegantes", para que no las presente como tales');
+  const porCampo = await buscarEnTienda(cfg, { texto: 'blusa', color: 'Blanca' });
+  ok(tit(porCampo) === tit(blanca), 'da lo mismo si el color llega aparte y en femenino');
+  const ivory = await buscarEnTienda(cfg, { texto: 'falda blanca' });
+  ok(tit(ivory) === 'FALDA DENIM IVORY', 'una pieza sin color cargado cuenta si su nombre lo dice');
+  ponerCatalogo('casaprecis.com', [...blusas, blusa(8, 'FALDA NOA', 'Santo Azul', 'café', '2026-12-17', 'C79'), blusa(9, 'FALDA OJALILLO', 'Casa Precis', 'azul', '2026-10-01', 'C79')]);
+  const azul = await buscarEnTienda(cfg, { texto: 'falda azul' });
+  ok(tit(azul) === 'FALDA OJALILLO', 'una falda cafe de la marca Santo Azul no sale cuando piden una falda azul');
+  ok(leerPedido('café').colores.length === 0 && leerPedido('bolso café').colores[0].nombre === 'cafe', '"café" solo se busca como producto; "bolso café" si es un color');
+  ponerCatalogo('casaprecis.com', blusas);
+  const fucsia = await buscarEnTienda(cfg, { texto: 'blusa fucsia' });
+  ok(fucsia.items.length === 0 && /En color fucsia no encontré nada/.test(fucsia.texto) && /otros colores: azul, negro, blanco/.test(fucsia.texto) &&
+     /No le mandes esas como si fueran lo que pidió/.test(fucsia.texto),
+     'si en ese color no hay, no se manda otro color: se le dice en cuales si hay');
+  const sinColor = await buscarEnTienda(cfg, { texto: 'blusa' });
+  ok(sinColor.items.length === 2 && tit(sinColor) === 'BLUSA EIRA · BLUSA ELYN DENIM', 'sin color pedido todo sigue como antes, con dos piezas por vez');
+  ok(maxPiezas({}) === 2 && maxPiezas({ WHATSAPP_MAX_PIEZAS: '3' }) === 3 && maxPiezas({ WHATSAPP_MAX_PIEZAS: '9' }) === 2, 'el tope es dos y solo acepta de una a tres');
+
+  console.log('\n17 de diciembre: no repetir lo que ya vio');
+  const vistas = ['BLUSA HALO', 'BLUSA LUTECIA'];
+  const otraVez = await buscarEnTienda(cfg, { texto: 'blusa blanca', yaMostradas: vistas });
+  ok(tit(otraVez) === 'BLUSA LUME MANGA CORTA ARGOLLAS' && /Ya le habías mostrado antes: BLUSA (HALO|LUTECIA), BLUSA (HALO|LUTECIA)\./.test(otraVez.texto),
+     'la segunda busqueda trae lo que falta por ver, no las mismas dos');
+  const yaTodo = await buscarEnTienda(cfg, { texto: 'blusa blanca', yaMostradas: [...vistas, 'BLUSA LUME MANGA CORTA ARGOLLAS'] });
+  ok(yaTodo.items.length === 0 && /solo aparecen piezas que ya le mostraste/.test(yaTodo.texto) && /no las repitas/.test(yaTodo.texto),
+     'y si ya vio todas, no se le manda ninguna: se le pregunta que busca');
+  const laNombra = await buscarEnTienda(cfg, { texto: 'blusa halo', yaMostradas: vistas });
+  ok(laNombra.items[0].titulo === 'BLUSA HALO', 'si la persona nombra una pieza que ya vio, esa si se le vuelve a mostrar');
+  ok(palabrasPropias(blusas[1]).join() === 'elyn,denim' && palabrasPropias(blusas[0]).join() === 'eira', 'nombrar es decir la palabra propia de la pieza, no su categoria');
+
+  console.log('\n17 de diciembre: primero lo que esta en la tienda del anuncio');
+  const en79 = await buscarEnTienda(cfg, { texto: 'blusa blanca', anuncio: anuncioG2 });
+  ok(en79.items[0].titulo === 'BLUSA LUME MANGA CORTA ARGOLLAS' && en79.items[0].sedes.join() === 'Calle 79',
+     'a quien llego por el anuncio de la Calle 79 le sale primero la blusa blanca que esta en la Calle 79');
+  ok(/Alguna de estas piezas NO está en esa tienda/.test(en79.texto), 'y si alguna de las que ve esta en otra sede, se le avisa al asistente para que lo diga');
+  const sinAnuncio = await buscarEnTienda(cfg, { texto: 'blusa blanca' });
+  ok(sinAnuncio.items[0].titulo === 'BLUSA HALO', 'quien no llego por un anuncio las ve en el orden de siempre');
+  global.fetch = fetchReal; delete process.env.SHOPIFY_STOREFRONT_TOKEN;
+  ponerCatalogo('casaprecis.com', tienda);
 
   console.log(fallos ? `\n${fallos} FALLAS\n` : '\nTodo pasa.\n');
   process.exit(fallos ? 1 : 0);

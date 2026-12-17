@@ -524,7 +524,53 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   limpiar(); BASE.wa_config[0].catalogo = { shopify: 'tienda-de-prueba.com' };
   modelo.busca = { que: 'Flor de Mayo' };
   await atender(entrante('Hola, busco algo de flor de mayo'));
-  ok(fotos().length === 3, 'quien no llego por un anuncio sigue buscando en toda la tienda');
+  ok(fotos().length === 2 && fotos().some(f => !/Manuela Cabrales/.test(f)), 'quien no llego por un anuncio sigue buscando en toda la tienda');
+
+  /* ---------------------------------------------------------------- */
+  /* 17 de diciembre de 2026: una clienta vio dos blusas, contesto "No
+     gracias" y el asistente le mando una tercera y le repitio las dos. */
+  console.log('\n17 de diciembre: "No gracias" y piezas repetidas');
+  const dice = texto => ({ de: 'cliente', texto });
+  ok(T.dijoQueNo([dice('No gracias')]) && T.dijoQueNo([dice('No, muchas gracias')]) && T.dijoQueNo([dice('Ninguna me gusta')]) &&
+     T.dijoQueNo([dice('no era lo que buscaba')]) && T.dijoQueNo([dice('Por ahora no')]),
+     'un no corto se reconoce como un no');
+  ok(!T.dijoQueNo([dice('No gracias, ¿tienen camisas?')]) && !T.dijoQueNo([dice('no quiero ese, quiero ver otro')]) &&
+     !T.dijoQueNo([dice('No gracias pero muéstrame vestidos')]) && !T.dijoQueNo([dice('No quiero ir a la tienda, me lo envían')]),
+     'un no que trae otra peticion sigue su camino normal');
+  ok(!T.dijoQueNo([dice('No')]) && !T.dijoQueNo([dice('Gracias')]) && !T.dijoQueNo([dice('No sé cuál escoger')]) &&
+     !T.dijoQueNo([dice('No gracias'), { de: 'bot', texto: 'Listo' }]),
+     'y un "no" suelto, un "gracias" o una duda no cuentan como rechazo');
+  ok(T.piezasYaEnviadas([{ de: 'bot', tipo: 'image', texto: '*BLUSA EIRA*\nÁngela Jaramillo\n$360.000' }, { de: 'bot', tipo: 'text', texto: '*Hola*' },
+                         { de: 'humano', tipo: 'image', texto: '*OTRA*' }]).join() === 'BLUSA EIRA',
+     'las piezas ya enviadas se leen del pie de las fotos que mando el asistente');
+
+  limpiar(); BASE.wa_config[0].catalogo = { shopify: 'aretes-de-prueba.com' };
+  cat.ponerCatalogo('aretes-de-prueba.com', ['LUNA', 'SOL', 'MAR'].map(n => pieza('aretes-' + n.toLowerCase(), 'ARETES ' + n, 'Sara & Flora', ['aretes'])));
+  modelo.busca = { que: 'aretes' }; modelo.texto = 'Mira estas dos, ¿cuál te gusta?';
+  await atender(entrante('Hola, busco unos aretes'));
+  const primeras = fotos().map(f => f.split('\n')[0]);
+  ok(primeras.length === 2, 'la primera vez le llegan dos piezas, no tres');
+
+  ENVIOS.length = MODELO.length = 0;
+  await atender(entrante('No gracias'));
+  ok(fotos().length === 0 && ENVIOS.length === 1, 'cuando dice "No gracias" le llega un solo mensaje y ninguna foto');
+  ok(MODELO.every(m => !m.tools.some(h => h.name === 'buscar_producto')), 'en ese turno el asistente no tiene con que buscar');
+  ok(/acaba de decirte que no/.test(MODELO[0].system) && /no repitas ni vuelvas a ofrecer las que ya vio/.test(MODELO[0].system),
+     'y se le pide no insistir ni repetir lo que ya mostro');
+  ok(!/—|–/.test(MODELO[0].system.slice(MODELO[0].system.indexOf('EN ESTE MENSAJE'))), 'esa instruccion tampoco lleva guion largo');
+
+  ENVIOS.length = MODELO.length = 0;
+  await atender(entrante('Bueno, muéstrame más aretes'));
+  const segundas = fotos().map(f => f.split('\n')[0]);
+  ok(segundas.length === 1 && !primeras.includes(segundas[0]), 'si despues pide mas, le llega lo que no habia visto y no las mismas dos');
+  ok(MODELO[0].tools.some(h => h.name === 'buscar_producto') && !/acaba de decirte que no/.test(MODELO[0].system), 'y el asistente vuelve a poder buscar');
+  const aviso = JSON.stringify(MODELO[1].messages[MODELO[1].messages.length - 1].content);
+  ok(/Ya le habías mostrado antes/.test(aviso), 'al asistente se le recuerda que piezas ya vio la persona');
+
+  ENVIOS.length = MODELO.length = 0;
+  await atender(entrante('¿Y qué más aretes hay?'));
+  ok(fotos().length === 0 && /solo aparecen piezas que ya le mostraste/.test(JSON.stringify(MODELO[1].messages[MODELO[1].messages.length - 1].content)),
+     'cuando ya vio todo lo que hay, no se le repite ninguna');
 
   /* ---------------------------------------------------------------- */
   console.log('\nSeguimiento a quien dejo de responder (viene apagado)');

@@ -525,6 +525,104 @@ const variantesDe = k => [k, ...(SINONIMOS[k] || SINONIMOS[k.replace(/s$/, '')] 
 const enFrase = s => ' ' + sinTildes(s).replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
 
 /**
+ * Los colores, como los dice la gente y como los guarda la tienda.
+ *
+ * El 17 de diciembre de 2026 una clienta pidio "una blusa elegante blanca" y
+ * recibio dos blusas azules, una de ellas de denim. La busqueda trataba
+ * "blanca" como una palabra mas del nombre, no la encontraba en ninguna parte
+ * y devolvia las blusas mas nuevas. En la tienda el color si esta, pero como
+ * opcion de cada pieza y en masculino: "blanco".
+ *
+ * Cada renglon: como lo puede decir el cliente y que palabras de la tienda
+ * cuentan como ese color. Salio de mirar los 33 valores reales de Casa Precis.
+ */
+const COLORES = [
+  { dicho: ['blanco', 'blanca', 'marfil', 'ivory'],                 tienda: ['blanco', 'marfil', 'ivory'] },
+  { dicho: ['negro', 'negra'],                                      tienda: ['negro'] },
+  { dicho: ['azul'],                                                tienda: ['azul'] },
+  { dicho: ['rojo', 'roja'],                                        tienda: ['rojo'] },
+  { dicho: ['verde'],                                               tienda: ['verde'] },
+  { dicho: ['amarillo', 'amarilla'],                                tienda: ['amarillo'] },
+  { dicho: ['gris'],                                                tienda: ['gris'] },
+  { dicho: ['beige', 'nude'],                                       tienda: ['beige', 'nude', 'taupe'] },
+  { dicho: ['rosado', 'rosada', 'rosa'],                            tienda: ['rosado', 'rosa', 'fucsia'] },
+  { dicho: ['fucsia'],                                              tienda: ['fucsia'] },
+  { dicho: ['morado', 'morada', 'lila', 'violeta'],                 tienda: ['morado', 'lila'] },
+  { dicho: ['naranja', 'anaranjado', 'anaranjada'],                 tienda: ['naranja'] },
+  { dicho: ['vinotinto', 'vinotinta', 'vino'],                      tienda: ['vinotinto', 'vino'] },
+  { dicho: ['dorado', 'dorada', 'oro'],                             tienda: ['dorado', 'oro'] },
+  { dicho: ['plateado', 'plateada', 'plata'],                       tienda: ['plateado', 'plata'] },
+  { dicho: ['cafe', 'marron', 'chocolate'],                         tienda: ['cafe', 'chocolate'] },
+];
+/* Palabras que son color y tambien otra cosa: un cafe, un vino, un chocolate,
+   una rosa, una marca que se llama "De Oro". Filtran por color igual, pero no
+   se sacan del texto: quien pregunta "tienen cafe" busca cafe, no bolsos cafes. */
+const COLOR_DUDOSO = new Set(['oro', 'plata', 'cafe', 'chocolate', 'vino', 'rosa', 'marfil', 'lila', 'violeta', 'naranja']);
+
+function colorDe(palabra) {
+  const fs = formas(sinTildes(palabra));
+  const c = COLORES.find(x => x.dicho.some(d => fs.includes(d)));
+  return c ? { nombre: c.dicho[0], tienda: c.tienda, dudoso: fs.some(f => COLOR_DUDOSO.has(f)) } : null;
+}
+
+/**
+ * Parte lo que pidieron en dos: las palabras que describen la pieza y los
+ * colores. El color puede venir en el texto ("blusa blanca") o aparte, en el
+ * campo color. Un color que no esta en la lista se busca tal cual.
+ */
+function leerPedido(texto, colorAparte) {
+  const colores = [];
+  const agregar = c => { if (c && !colores.some(x => x.nombre === c.nombre)) colores.push(c); };
+  const claves = [];
+  for (const w of palabras(texto)) {
+    const c = colorDe(w);
+    agregar(c);
+    if (!c || c.dudoso) claves.push(w);
+  }
+  /* "Tienen cafe", "algo de oro": si lo unico que dijo es una de esas palabras
+     de doble sentido, se busca como texto y no se filtra por color. */
+  if (claves.length && claves.every(w => { const c = colorDe(w); return c && c.dudoso; })) colores.length = 0;
+  for (const w of enPalabras(colorAparte)) {
+    if (w.length < 3 || VACIAS.has(w)) continue;
+    agregar(colorDe(w) || { nombre: w, tienda: [w], dudoso: false });
+  }
+  return { claves, colores };
+}
+
+/* Una variante es de ese color si lo dice su opcion de color. */
+const varianteDeColor = (v, colores) =>
+  colores.some(c => c.tienda.some(t => tienePalabra(enPalabras(v.color), t)));
+/* Una pieza que no tiene el color cargado tambien lo es si lo dice su nombre o
+   una etiqueta: "FALDA OJALILLO AZUL". La marca no cuenta: hay una que se
+   llama Santo Azul y otra Ette De Oro, y con ellas una falda cafe salia como
+   azul. Si la pieza si tiene color cargado, manda ese y no el nombre. */
+const piezaDiceColor = (p, colores) => {
+  if (p.disponibles.some(v => v.color)) return false;
+  const donde = [...enPalabras(p.titulo), ...p.tags.flatMap(enPalabras)];
+  return colores.some(c => c.tienda.some(t => tienePalabra(donde, t)));
+};
+
+/* Cuantas piezas se muestran por vez. El 17 de diciembre de 2026 Casa Precis
+   dijo que tres fotos seguidas, cada una con su texto, se sentian abrumadoras.
+   Quedan dos. Se cambia con WHATSAPP_MAX_PIEZAS (de 1 a 3). */
+function maxPiezas(env = process.env) {
+  const n = Math.floor(Number(env.WHATSAPP_MAX_PIEZAS));
+  return n >= 1 && n <= 3 ? n : 2;
+}
+const EN_LETRAS = { 1: 'una', 2: 'dos', 3: 'tres' };
+/* En cuantos nombres de la tienda puede estar una palabra para que siga
+   contando como el nombre propio de una pieza. */
+const NOMBRE_PROPIO_MAX = 4;
+
+/* Las palabras del nombre que son propias de esa pieza: las que no son su
+   categoria ("blusa") ni su color. Sirven para saber si el cliente la nombro. */
+function palabrasPropias(p) {
+  const deEtiquetas = p.tags.flatMap(enPalabras);
+  return enPalabras(p.titulo).filter(w =>
+    w.length > 2 && !VACIAS.has(w) && !colorDe(w) && !tienePalabra(deEtiquetas, w));
+}
+
+/**
  * Las marcas de la tienda que el anuncio nombra.
  *
  * El 16 de diciembre de 2026 una clienta llego por el anuncio de la coleccion
@@ -612,12 +710,13 @@ function puntosDeTexto(p, claves) {
 }
 
 function buscar(productos, f) {
-  const claves    = palabras(f.texto);
+  const pedido    = leerPedido(f.texto, f.sinColor ? '' : f.color);
+  const claves    = pedido.claves;
+  const colores   = f.sinColor ? [] : pedido.colores;
   const clavesAnuncio = palabras(f.textoAnuncio);
   const soloMarca = f.soloMarca ? enFrase(f.soloMarca).trim() : null;
   const preferidas = (f.marcasPreferidas || []).map(m => enFrase(m).trim());
   const talla     = normTalla(f.talla);
-  const color     = sinTildes(f.color);
   const precioMax = Number(f.precioMax) > 0 ? Number(f.precioMax) : null;
   const precioMin = Number(f.precioMin) > 0 ? Number(f.precioMin) : null;
 
@@ -626,9 +725,18 @@ function buscar(productos, f) {
   for (const p of productos) {
     const marcaPlana = enFrase(p.marca).trim();
     if (soloMarca && marcaPlana !== soloMarca) continue;
+    /* Si pidio un color, la pieza tiene que ser de ese color y saberse: o lo
+       dice una variante disponible, y entonces solo cuentan esas, o lo dice
+       el nombre de la pieza. Antes pasaba cualquier pieza que no tuviera el
+       color cargado, y casi ninguna busqueda filtraba de verdad. */
+    let deColor = p.disponibles;
+    if (colores.length) {
+      const porVariante = p.disponibles.filter(v => varianteDeColor(v, colores));
+      if (porVariante.length) deColor = porVariante;
+      else if (!piezaDiceColor(p, colores)) continue;
+    }
     /* Variantes que sirven: disponibles y dentro de lo que pidio el cliente. */
-    const sirven = p.disponibles.filter(v => {
-      if (color && v.color && !v.color.includes(color)) return false;
+    const sirven = deColor.filter(v => {
       if (precioMax && v.precio > precioMax) return false;
       if (precioMin && v.precio < precioMin) return false;
       if (!talla) return true;
@@ -660,7 +768,6 @@ function buscar(productos, f) {
     if (talla) {
       puntaje += sirven.some(v => v.talla === talla) ? 4 : 1;  /* exacta pesa mas que unica */
     }
-    if (color && sirven.some(v => v.color && v.color.includes(color))) puntaje += 3;
     /* Solo ordena: una pieza de las marcas del anuncio no entra por serlo, pero
        si ya venia al caso, va primero. */
     if (preferidas.includes(marcaPlana)) puntaje += 2;
@@ -715,10 +822,15 @@ function linkDe(dominio, handle, utm) {
  * Lo que el asistente ve. Texto corto y plano: el modelo no necesita el JSON
  * completo y cada campo de mas es una oportunidad de que invente.
  */
-function paraElModelo(items, tallaPedida, encabezado) {
+function paraElModelo(items, tallaPedida, encabezado, avisos = []) {
+  const tope = EN_LETRAS[maxPiezas()];
   const lineas = items.map((it, i) => {
     const tallas = it.tallas.join(', ');
     return `${i + 1}. ${it.titulo} | ${it.marca} | ${pesos(it.precio)}` +
+           /* El color va escrito porque el 17 de diciembre de 2026 el
+              asistente dijo "es blanca" de una blusa negra: no tenia el dato
+              y lo supuso. */
+           (it.colores && it.colores.length ? ` | color ${it.colores.join(', ')}` : ' | color sin cargar') +
            /* Solo se grita cuando el cliente pregunto por talla. Un arete no
               tiene talla y decirlo en cada busqueda es ruido que termina en
               una respuesta rara. */
@@ -739,9 +851,12 @@ function paraElModelo(items, tallaPedida, encabezado) {
     'Se envían las fotos de las piezas que nombres por su marca o por su nombre.',
     'Si alguna no viene al caso, no la nombres y no se le envía. Si no nombras',
     'ninguna, se le envían todas las de esta lista.',
-    'Son máximo tres. Después de mostrarlas espera a que la persona te diga cuál',
+    `Son máximo ${tope}. Después de mostrarlas espera a que la persona te diga cuál`,
     'le gustó: no busques ni mandes más piezas hasta que responda o te pida otras.',
+    'Di cuántas son tal como están en esta lista, y de cada pieza di solo lo que',
+    'aquí aparece. Si el color dice "sin cargar", no digas de qué color es.',
     '',
+    ...(avisos.length ? [...avisos, ''] : []),
     /* Sin esta advertencia el modelo daba por hecho que todo lo devuelto era
        de la talla pedida, y terminaba ofreciendo como XL piezas de las que no
        sabemos la talla. */
@@ -796,22 +911,76 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
   /* De que marca es el anuncio por el que llego la persona, si llego por uno. */
   const delAnuncio = marcasDelAnuncio(filtros.anuncio, productos, dominio);
   const marca = !filtros.fueraDelAnuncio && delAnuncio.unica ? delAnuncio.unica : null;
-
   const textoAnuncio = (filtros.anuncio && filtros.anuncio.muestra) || '';
+  const pedido = leerPedido(filtros.texto, filtros.color);
+
+  /* Lo que ya se le envio en esta conversacion no se vuelve a enviar.
+     El 17 de diciembre de 2026 una clienta vio dos blusas, contesto "No
+     gracias" y recibio otra vez las mismas dos. La unica razon para repetir
+     una pieza es que la persona la nombre ("la Eira, ¿en que tallas?"). */
+  const yaVistas = new Set((filtros.yaMostradas || []).map(t => enFrase(t).trim()).filter(Boolean));
+  const repetidas = [];
+  /* Nombrarla es decir una palabra que casi solo tiene esa pieza: "Eira",
+     "Lume", "Vexillaria". "Flor", "denim" o "midi" estan en decenas de nombres
+     y no nombran a ninguna: con ellas se repetiria lo mismo cada vez. */
+  const enCuantas = new Map();
+  const cuantasLaTienen = w => {
+    if (!enCuantas.has(w)) enCuantas.set(w, productos.filter(x => tienePalabra(enPalabras(x.titulo), w)).length);
+    return enCuantas.get(w);
+  };
+  const laNombro = p => palabrasPropias(p).some(w =>
+    pedido.claves.some(k => mismaPalabra(k, w) && cuantasLaTienen(k) <= NOMBRE_PROPIO_MAX));
+  const buscarNuevo = f => buscar(productos, f).filter(r => {
+    if (!yaVistas.has(enFrase(r.p.titulo).trim())) return true;
+    if (laNombro(r.p)) return true;
+    if (!repetidas.some(x => x.p.handle === r.p.handle)) repetidas.push(r);
+    return false;
+  });
+  const soloRepetidas = () => ({
+    items: [], marca: marca ? marca.nombre : null,
+    texto: `Con lo que pidió solo aparecen piezas que ya le mostraste en esta conversación (${repetidas.slice(0, 4).map(r => r.p.titulo).join(', ')}). ` +
+           'No se le vuelven a enviar, y tú no las repitas ni las vuelvas a ofrecer. ' +
+           'Dile en una línea que con lo que busca eso es lo que aparece por ahora, y hazle UNA sola pregunta para afinar ' +
+           '(color, estilo, ocasión o presupuesto), o ofrécele que una persona del equipo le busque más opciones en la tienda.',
+  });
+
+  /* Pidio un color y de ese color no hay, pero la pieza si existe en otros.
+     Lo peor que se puede hacer es mandarle otro color como si fuera el que
+     pidio. Devuelve null si el problema no es el color. */
+  const sinEseColor = () => {
+    if (!pedido.colores.length) return null;
+    const enOtros = buscar(productos, { ...filtros, sinColor: true, ...(marca ? { soloMarca: marca.plano } : {}) });
+    if (!enOtros.length) return null;
+    const pedidos = pedido.colores.map(c => c.nombre).join(' o ');
+    const hay = [...new Set(enOtros.flatMap(r => r.sirven.map(v => v.color)).filter(Boolean))].slice(0, 6);
+    return {
+      items: [], marca: marca ? marca.nombre : null,
+      texto: `En color ${pedidos} no encontré nada disponible en la página con lo que pidió` + (marca ? ` dentro de ${marca.nombre}. ` : '. ') +
+             (hay.length ? `Sí aparece en otros colores: ${hay.join(', ')}. ` : 'Sí aparecen piezas parecidas, pero sin el color cargado. ') +
+             `No le mandes esas como si fueran lo que pidió ni digas que alguna es ${pedidos}. ` +
+             (marca ? 'No le muestres piezas de otras marcas por tu cuenta. ' : '') +
+             `Dile con franqueza que en ${pedidos} no te aparece ahora, que no todo lo de la tienda está en la página, ` +
+             'y pregúntale si quiere ver otro color o si prefiere que una persona del equipo lo confirme en la tienda.',
+    };
+  };
+
   let crudos, encabezado = null;
   if (marca) {
-    crudos = buscar(productos, { ...filtros, soloMarca: marca.plano, textoAnuncio });
+    crudos = buscarNuevo({ ...filtros, soloMarca: marca.plano, textoAnuncio });
     encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}, así que busqué solo dentro de ${marca.nombre}.`;
+    if (!crudos.length && repetidas.length) return soloRepetidas();
+    if (!crudos.length) { const r = sinEseColor(); if (r) return r; }
     if (!crudos.length) {
       /* Con esas palabras no hay nada de la marca. Antes de salirse a otras
          marcas, que fue justo el error, se muestran las piezas de ella. */
-      crudos = buscar(productos, { ...filtros, texto: '', soloMarca: marca.plano, textoAnuncio });
+      crudos = buscarNuevo({ ...filtros, texto: '', color: '', soloMarca: marca.plano, textoAnuncio });
       if (crudos.length) {
         encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}. Con esas palabras no encontré nada ` +
           `dentro de ${marca.nombre}, así que estas son piezas de ${marca.nombre} que sí están disponibles. ` +
           'No le digas que son lo que pidió: preséntalas como lo que hay de la colección y pregúntale cuál se parece a lo que vio.';
       }
     }
+    if (!crudos.length && repetidas.length) return soloRepetidas();
     if (!crudos.length) {
       console.log(`[catalogo] anuncio de ${marca.nombre}: no hay piezas de la marca que cumplan lo pedido`);
       return {
@@ -824,9 +993,12 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
       };
     }
   } else {
-    crudos = buscar(productos, { ...filtros, marcasPreferidas: delAnuncio.todas.map(m => m.plano), textoAnuncio });
+    crudos = buscarNuevo({ ...filtros, marcasPreferidas: delAnuncio.todas.map(m => m.plano), textoAnuncio });
   }
-  crudos = crudos.slice(0, 3);
+
+  if (!crudos.length && repetidas.length) return soloRepetidas();
+
+  if (!crudos.length) { const r = sinEseColor(); if (r) return r; }
 
   if (!crudos.length) {
     /* El 16 de diciembre de 2026 una clienta pidio el precio del "conjunto
@@ -845,39 +1017,75 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
   }
 
   /* Se pregunta por las sedes de la variante mas barata de cada pieza, que es
-     la que se le muestra al cliente. Si no hay token o falla, viene vacio. */
-  const idsMostrados = crudos
-    .map(({ sirven }) => sirven.slice().sort((a, b) => a.precio - b.precio)[0])
-    .map(v => v && v.id).filter(Boolean);
-  const sedes = await sedesDe(dominio, token, idsMostrados, cfgCatalogo.sedes);
+     la que se le muestra al cliente. Si no hay token o falla, viene vacio.
+     Se miran las diez primeras y no solo las que se van a mostrar, para poder
+     preferir las que estan en la tienda del anuncio. */
+  const barataDe = r => r.sirven.slice().sort((a, b) => a.precio - b.precio)[0];
+  const candidatas = crudos.slice(0, 10);
+  const sedes = await sedesDe(dominio, token, candidatas.map(r => (barataDe(r) || {}).id).filter(Boolean), cfgCatalogo.sedes);
+  const sedesDeLaPieza = r => { const b = barataDe(r); return (b && b.id && sedes.get(b.id)) || []; };
 
-  const items = crudos.map(({ p, sirven, tallaConfirmada }) => {
-    const barata = sirven.slice().sort((a, b) => a.precio - b.precio)[0];
+  /* Quien llego por el anuncio de una tienda ve primero lo que esta en esa
+     tienda. El 17 de diciembre de 2026 a una clienta del anuncio de la Calle
+     79 se le ofrecio una blusa que solo estaba en Cartagena. Solo desempata:
+     lo que mas se parece a lo pedido y lo que se ve en el anuncio siguen
+     yendo antes. */
+  const tiendaAnuncio = sinTildes((filtros.anuncio && filtros.anuncio.tienda) || '').trim();
+  if (tiendaAnuncio) {
+    const alla = r => (sedesDeLaPieza(r).some(sd => sinTildes(sd).trim() === tiendaAnuncio) ? 1 : 0);
+    candidatas.sort((a, b) => b.puntaje - a.puntaje || b.afin - a.afin || alla(b) - alla(a));
+  }
+  const mostradas = candidatas.slice(0, maxPiezas());
+
+  const items = mostradas.map(r => {
+    const { p, sirven, tallaConfirmada } = r;
+    const barata = barataDe(r);
     return {
       titulo: p.titulo,
       marca:  p.marca,
       precio: barata.precio,
       tallas: [...new Set(sirven.map(v => v.talla).filter(Boolean))],
+      colores: [...new Set(sirven.map(v => v.color).filter(Boolean))].slice(0, 4),
       /* Viaja hasta el pie de foto: una pieza sin talla cargada no se puede
          anunciar como si fuera de la talla que pidio el cliente. */
       tallaConfirmada,
-      sedes:  (barata.id && sedes.get(barata.id)) || [],
+      sedes:  sedesDeLaPieza(r),
       imagen: p.imagen,
       url:    linkDe(dominio, p.handle, cfgCatalogo.utm),
     };
   });
 
+  const avisos = [];
+  /* Palabras del pedido que no coinciden con nada de lo que se muestra:
+     "elegante", "de fiesta", "larga". La tienda no guarda eso, asi que la
+     pieza salio por la otra palabra. Sin este aviso el asistente la presentaba
+     como si fuera justo lo que pidieron. */
+  const sinEco = pedido.claves.filter(k => !colorDe(k) && !mostradas.some(r => puntosDeTexto(r.p, [k]) > 0));
+  const conEco = pedido.claves.filter(k => !sinEco.includes(k));
+  if (sinEco.length && conEco.length) {
+    avisos.push(`OJO: estas piezas salieron por "${conEco.join(' ')}". La tienda no dice si son "${sinEco.join('", "')}", ` +
+                'así que no las presentes como si lo fueran. Di lo que sí sabes de cada una y pregúntale si alguna se parece a lo que busca.');
+  }
+  if (repetidas.length) {
+    avisos.push(`Ya le habías mostrado antes: ${repetidas.slice(0, 4).map(r => r.p.titulo).join(', ')}. ` +
+                'Esas no se le vuelven a enviar: no las ofrezcas otra vez, salvo que ella pregunte por alguna.');
+  }
+  if (tiendaAnuncio && items.some(it => it.sedes.length && !it.sedes.some(sd => sinTildes(sd).trim() === tiendaAnuncio))) {
+    avisos.push(`Esta persona llegó por el anuncio de la tienda ${filtros.anuncio.tienda}. Alguna de estas piezas NO está en esa tienda: ` +
+                'dilo claro al nombrarla, para que no vaya a buscarla donde no está.');
+  }
+
   return { items, marca: marca ? marca.nombre : null,
-           texto: paraElModelo(items, normTalla(filtros.talla), encabezado) };
+           texto: paraElModelo(items, normTalla(filtros.talla), encabezado, avisos) };
 }
 
-module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos };
+module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos, maxPiezas };
 
 /* Expuesto para probar la logica pura sin red ni base de datos. */
 module.exports._test = {
   normalizar, normalizarGQL, buscar, normTalla, indiceOpcion,
   dominioValido, tokenDe, limpio, palabras, paraElModelo, mismaPalabra, sinTildes,
-  marcasEnTexto, marcasDelAnuncio, linkDe,
+  marcasEnTexto, marcasDelAnuncio, linkDe, leerPedido, colorDe, palabrasPropias, maxPiezas,
   /* Para probar buscarEnTienda sin red: deja un catalogo ya cargado. */
   ponerCatalogo: (dominio, productos) => cache.set(dominio, { ts: Date.now(), productos }),
 };

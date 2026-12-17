@@ -392,7 +392,7 @@ const HERRAMIENTA_CATALOGO = {
     properties: {
       que:        { type: 'string', description: 'Lo que busca, con las palabras de una tienda y ya sin errores de escritura: "vestido de fiesta", "set vinotinto", "zapatos negros", "aretes". Si escribió "psnton a rallas", tú buscas "pantalón de rayas"' },
       talla:      { type: 'string', description: 'Solo si la dijo: S, M, L, XS, 38, unica' },
-      color:      { type: 'string', description: 'Solo si lo dijo' },
+      color:      { type: 'string', description: 'El color, si lo dijo: blanco, negro, vinotinto. Pásalo siempre que lo diga: es lo único que hace que la búsqueda traiga piezas de ese color' },
       precio_max: { type: 'number', description: 'Presupuesto maximo en pesos, solo si lo dijo' },
       otras_marcas: { type: 'boolean', description: 'Ponlo en true SOLO si la persona llegó por el anuncio de una marca y pidió ver otras marcas, o aceptó que le muestres alternativas. Si no, no lo mandes' },
     },
@@ -456,8 +456,55 @@ function tallaDelMensaje(texto) {
   return m ? m[1].toLowerCase() : null;
 }
 
+/**
+ * Las piezas que ya se le enviaron en esta conversacion, por su nombre.
+ * Cada foto se guarda con su pie, y el pie empieza con el nombre entre
+ * asteriscos. Con esto la busqueda no vuelve a mandar lo que ya vio.
+ */
+function piezasYaEnviadas(historial) {
+  const nombres = [];
+  for (const m of historial || []) {
+    if (m.de !== 'bot' || m.tipo !== 'image') continue;
+    const r = /^\*([^*\n]{2,90})\*/.exec(String(m.texto || ''));
+    if (r && !nombres.includes(r[1].trim())) nombres.push(r[1].trim());
+  }
+  return nombres;
+}
+
+/**
+ * La persona dijo que no, sin pedir nada mas?
+ *
+ * El 17 de diciembre de 2026 una clienta contesto "No gracias" a dos blusas y
+ * el asistente le mando una tercera y le repitio las dos primeras. Decirle al
+ * modelo "no insistas" no alcanza: mientras tenga la herramienta de buscar,
+ * busca. Por eso, cuando el mensaje es un no, en ese turno no se le da.
+ *
+ * Solo cuenta un no corto y sin otra peticion adentro. "No, gracias, pero
+ * ¿tienen camisas?" es una pregunta y sigue su camino normal. "No quiero" y
+ * "ya no" se dejaron por fuera a proposito: casi siempre traen algo mas
+ * ("no quiero ir, me lo envian").
+ */
+const DIJO_QUE_NO = /\bno,?\s+(muchas\s+)?gracias\b|\bgracias,?\s+(pero\s+)?no\b|\bno me interesan?\b|\bno estoy interesad[ao]\b|\b(por ahora|por el momento) no\b|\bno por (ahora|el momento)\b|\bningun[oa]\b|\bno (es|era|son|eran) lo que (busco|buscaba|quiero|queria|quería)\b|\bno me (gusta|gustan|gusto|gustó|gustaron|convence|convencen)\b/i;
+const PIDE_ALGO = /\?|\b(pero|sino|mejor|busco|quiero ver|quisiera|tienes|tienen|hay|otr[oa]s?|mu[eé]strame|ens[eé][nñ]ame|m[aá]ndame|cu[aá]nto|precio|talla|d[oó]nde)\b/i;
+
+function dijoQueNo(historial) {
+  const ultimos = [];
+  for (let i = (historial || []).length - 1; i >= 0 && historial[i].de === 'cliente'; i--) ultimos.unshift(String(historial[i].texto || ''));
+  const texto = ultimos.join(' ').trim();
+  if (!texto || texto.split(/\s+/).length > 10) return false;
+  return DIJO_QUE_NO.test(texto) && !PIDE_ALGO.test(texto);
+}
+
+const TEXTO_DIJO_QUE_NO =
+  '\nEN ESTE MENSAJE: la persona acaba de decirte que no, o que lo que le mostraste no era lo que buscaba. ' +
+  'No le muestres más piezas, no repitas ni vuelvas a ofrecer las que ya vio, y no insistas con la visita a la tienda. ' +
+  'Responde en máximo dos líneas. Si todavía no le has preguntado qué tenía en mente, hazle UNA sola pregunta corta ' +
+  'para entenderlo (color, estilo u ocasión). Si ya se lo habías preguntado y volvió a decir que no, despídete con ' +
+  'amabilidad y dile que aquí estás cuando quiera ver algo.';
+
 async function correrAsistente(cfg, historialCompleto, origen) {
-  const system = armarSystem(cfg, origen);
+  const seNego = dijoQueNo(historialCompleto.filter(m => m.tipo !== 'nota' && !esAvisoDeFallo(m)));
+  const system = armarSystem(cfg, origen) + (seNego ? '\n' + TEXTO_DIJO_QUE_NO : '');
   /* El aviso de "no pudo responder" es para quien mira la bandeja. Si entrara
      al historial quedaria como ultimo turno del asistente y el reintento
      creeria que ya no hay nada que contestar. */
@@ -470,7 +517,10 @@ async function correrAsistente(cfg, historialCompleto, origen) {
     return { texto: null, escalar: null, nombre: null, productos: [] };
   }
 
-  const herramientas = herramientasDe(cfg);
+  /* Cuando dijo que no, en este turno no hay con que buscar ni que mandar. */
+  const herramientas = seNego ? HERRAMIENTAS : herramientasDe(cfg);
+  if (seNego) console.log('[wa] la persona dijo que no: este turno va sin busqueda ni fotos');
+  const yaMostradas = piezasYaEnviadas(historialCompleto);
   const ultimoCliente = [...historial].reverse().find(m => m.de === 'cliente');
   const tallaDicha = tallaDelMensaje(ultimoCliente && ultimoCliente.texto);
   let escalar = null, nombre = null, productos = [];
@@ -496,6 +546,10 @@ async function correrAsistente(cfg, historialCompleto, origen) {
       } else if (b.name === 'guardar_contacto') {
         nombre = (b.input || {}).nombre || null;
         out = 'Nombre guardado.';
+      } else if (b.name === 'buscar_producto' && seNego) {
+        /* No se le ofrecio la herramienta, asi que no deberia llegar aqui.
+           Si llega, no se busca: que no dependa de que el modelo obedezca. */
+        out = 'La persona acaba de decir que no. No se busca ni se le envía nada en este mensaje.';
       } else if (b.name === 'buscar_producto') {
         const inp = b.input || {};
         /* Si el modelo no la paso pero el cliente si la dijo, se la ponemos. */
@@ -507,6 +561,8 @@ async function correrAsistente(cfg, historialCompleto, origen) {
             /* De cual anuncio llego, para no salirse de la marca anunciada. */
             anuncio: origen && origen.tipo ? origen : null,
             fueraDelAnuncio: inp.otras_marcas === true,
+            /* Lo que ya vio en esta conversacion no se le manda otra vez. */
+            yaMostradas,
           });
           /* Sin esta linea no hay forma de saber, mirando el log, si el
              asistente busco o solo dijo que iba a buscar. */
@@ -567,7 +623,14 @@ function fotosQueVienenAlCaso(texto, vistos, ultimaBusqueda) {
     return (marca.length >= 3 && t.includes(' ' + marca + ' ')) ||
            (titulo.length >= 5 && t.includes(' ' + titulo + ' '));
   });
-  return (nombradas.length ? nombradas : (ultimaBusqueda || [])).slice(0, 3);
+  /* El 17 de diciembre de 2026 escribio "mira estas tres" y despues nombro
+     solo una marca: salieron dos fotos y el mensaje decia tres. Si anuncia
+     tantas piezas como trajo la ultima busqueda, se mandan todas esas. */
+  const ultima = ultimaBusqueda || [];
+  const dicho = /\b(?:est[ao]s|l[ao]s)\s+(dos|tres|2|3)\b|\b(dos|tres|2|3)\s+(?:opciones|piezas)\b/.exec(t);
+  const anunciadas = dicho ? ({ dos: 2, tres: 3 }[dicho[1] || dicho[2]] || Number(dicho[1] || dicho[2])) : 0;
+  const todas = anunciadas && anunciadas === ultima.length && nombradas.length < anunciadas;
+  return (nombradas.length && !todas ? nombradas : ultima).slice(0, catalogo.maxPiezas());
 }
 
 /* ------------------------------------------------------------------ */
@@ -1226,7 +1289,7 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
      dice algo, despues llega el producto. Si escalo, no se mandan: la
      persona que retoma decide que mostrar. */
   if (!salida.escalar && salida.productos && salida.productos.length) {
-    for (const p of salida.productos.slice(0, 3)) {
+    for (const p of salida.productos.slice(0, catalogo.maxPiezas())) {
       if (!p.imagen) continue;
       const pie = pieDeFoto(p);
       const e = await enviarImagen(chat.telefono, p.imagen, pie);
@@ -2150,5 +2213,5 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          olvidarAnuncios: () => { anunciosCache.ts = 0; },
                          conTildes, tallaDelMensaje,
                          seguimientoQueToca, barrerSeguimientos, SEGUIMIENTOS, seguimientoActivo,
-                         esperaParaAgrupar, correrAsistente,
+                         esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };
