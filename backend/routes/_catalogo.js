@@ -389,6 +389,128 @@ async function cargarPorJson(dominio) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Colecciones: la landing de cada anuncio                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * El 19 de diciembre de 2026 Casa Precis armo en su tienda una coleccion por
+ * cada anuncio, con las piezas que de verdad se ven en el. La regla que puso
+ * Juan ese dia: a quien llega por un anuncio que tiene coleccion se le
+ * muestran SOLO piezas de esa coleccion.
+ *
+ * Aqui solo se trae la lista de piezas de la coleccion, en el orden en que el
+ * equipo las puso. Precio, tallas y disponibilidad salen del catalogo, que ya
+ * esta cargado.
+ */
+const MANEJO_COLECCION = /^[a-z0-9][a-z0-9-]{0,99}$/;
+
+/* Acepta el enlace completo que copia el equipo o solo el nombre de la
+   coleccion. El enlace tiene que ser de la tienda configurada: sin esto, un
+   enlace cualquiera pondria al servidor a pedirle datos a otro sitio. */
+function manejoDeColeccion(valor, dominio) {
+  const v = String(valor || '').trim().toLowerCase();
+  if (!v) return null;
+  if (MANEJO_COLECCION.test(v)) return v;
+  let u;
+  try { u = new URL(/^https?:\/\//.test(v) ? v : 'https://' + v); } catch (_) { return null; }
+  const host = u.hostname.replace(/^www\./, '');
+  if (!dominio || host !== String(dominio).toLowerCase().replace(/^www\./, '')) return null;
+  const m = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?collections\/([^/?#]+)/.exec(u.pathname);
+  return m && MANEJO_COLECCION.test(m[1]) ? m[1] : null;
+}
+
+const Q_COLECCION = `
+query Coleccion($handle: String!, $cursor: String) {
+  collection(handle: $handle) {
+    products(first: 250, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { handle }
+    }
+  }
+}`;
+
+async function cargarColeccion(dominio, token, manejo) {
+  const handles = [];
+  if (token) {
+    let cursor = null;
+    for (let p = 0; p < 4; p++) {
+      const d = await gql(dominio, token, Q_COLECCION, { handle: manejo, cursor });
+      const c = d && d.collection;
+      if (!c) return [];                    /* esa coleccion no existe en la tienda */
+      handles.push(...((c.products && c.products.nodes) || []).map(n => n && n.handle).filter(Boolean));
+      if (!c.products || !c.products.pageInfo || !c.products.pageInfo.hasNextPage) break;
+      cursor = c.products.pageInfo.endCursor;
+    }
+    return handles;
+  }
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  try {
+    const r = await fetch(`https://${dominio}/collections/${manejo}/products.json?limit=${POR_PAGINA_JSON}`,
+      { signal: ctrl.signal, headers: { accept: 'application/json', 'user-agent': UA } });
+    if (r.status === 404) return [];
+    if (!r.ok) throw new Error(`Shopify ${r.status}`);
+    const j = await r.json();
+    return (Array.isArray(j.products) ? j.products : []).map(x => x && x.handle).filter(Boolean);
+  } finally { clearTimeout(t); }
+}
+
+const colecciones = new Map();   /* dominio/manejo -> { ts, handles } */
+const colEnVuelo  = new Map();
+
+/* Igual que el catalogo: si ya hay una copia se devuelve esa de una y se
+   refresca por detras. La primera vez toca esperar. */
+function coleccionDe(dominio, token, manejo) {
+  if (!dominioValido(dominio) || !MANEJO_COLECCION.test(String(manejo || ''))) return Promise.resolve(null);
+  const llave = dominio + '/' + manejo;
+  const hit = colecciones.get(llave);
+  const refrescarla = () => {
+    if (colEnVuelo.has(llave)) return colEnVuelo.get(llave);
+    const pr = cargarColeccion(dominio, token, manejo)
+      .then(handles => {
+        colecciones.set(llave, { ts: Date.now(), handles });
+        console.log(`[catalogo] coleccion ${manejo}: ${handles.length} piezas`);
+        return handles;
+      })
+      .catch(e => {
+        console.error(`[catalogo] coleccion ${manejo} fallo:`, e.message);
+        if (hit) { colecciones.set(llave, { ...hit, ts: Date.now() - TTL_MS + 60000 }); return hit.handles; }
+        throw e;
+      })
+      .finally(() => colEnVuelo.delete(llave));
+    colEnVuelo.set(llave, pr);
+    return pr;
+  };
+  if (hit) {
+    if (Date.now() - hit.ts >= TTL_MS) refrescarla().catch(() => {});
+    return Promise.resolve(hit.handles);
+  }
+  return refrescarla();
+}
+
+/* Las piezas de una coleccion que hoy se pueden mostrar, en su orden.
+   null si no se pudo saber (la tienda no respondio o no hay tal coleccion):
+   quien llama decide que hacer, pero nunca es "mostrar cualquier cosa". */
+async function piezasDeColeccion(cfgCatalogo, manejo) {
+  const dominio = cfgCatalogo && cfgCatalogo.shopify;
+  if (!dominio || !manejo) return null;
+  const token = tokenDe(cfgCatalogo);
+  let handles;
+  try { handles = await conTiempo(coleccionDe(dominio, token, manejo), ESPERA_CLIENTE_MS); }
+  catch (_) { return null; }
+  if (!handles || !handles.length) return null;
+  const productos = await conTiempo(catalogoDe(dominio, token), ESPERA_CLIENTE_MS);
+  const porHandle = new Map(productos.map(x => [x.handle, x]));
+  return handles.map(h => porHandle.get(h)).filter(x => x && x.disponibles.length);
+}
+
+/* El enlace de la landing, para cuando la persona pide "el catalogo". */
+function linkDeColeccion(dominio, manejo, utm) {
+  const u = new URLSearchParams({ utm_source: 'whatsapp', utm_medium: 'asistente', utm_campaign: (utm && utm.campaign) || 'asistente-whatsapp' });
+  return `https://${dominio}/collections/${manejo}?${u}`;
+}
+
+/* ------------------------------------------------------------------ */
 /* Cache                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -517,7 +639,9 @@ const tienePalabra = (lista, k) => lista.some(w => mismaPalabra(w, k));
 /* Dos palabras para lo mismo. La clienta dice "conjunto" y en la tienda la
    pieza se llama "set": sin esto la busqueda no los junta. Corta a proposito:
    cada pareja de mas es una coincidencia que nadie pidio. */
-const SINONIMOS = { conjunto: ['set'], set: ['conjunto'] };
+/* "cartera" y "bolso": el 19 de diciembre de 2026, con la landing del anuncio,
+   quien pedia "la cartera plateada" no encontraba el bolso plateado que era. */
+const SINONIMOS = { conjunto: ['set'], set: ['conjunto'], cartera: ['bolso'], bolso: ['cartera'] };
 const variantesDe = k => [k, ...(SINONIMOS[k] || SINONIMOS[k.replace(/s$/, '')] || [])];
 
 /* Para comparar frases enteras: sin tildes, sin signos, con un espacio a cada
@@ -725,6 +849,8 @@ function buscar(productos, f) {
   for (const p of productos) {
     const marcaPlana = enFrase(p.marca).trim();
     if (soloMarca && marcaPlana !== soloMarca) continue;
+    /* f.soloHandles: las piezas de la landing del anuncio y su posicion. */
+    if (f.soloHandles && !f.soloHandles.has(p.handle)) continue;
     /* Si pidio un color, la pieza tiene que ser de ese color y saberse: o lo
        dice una variante disponible, y entonces solo cuentan esas, o lo dice
        el nombre de la pieza. Antes pasaba cualquier pieza que no tuviera el
@@ -783,7 +909,7 @@ function buscar(productos, f) {
        el texto del modelo y el pie de foto, para decir la verdad. */
     /* Que tanto se parece a lo que se ve en el anuncio. No decide si entra. */
     const afin = clavesAnuncio.length ? puntosDeTexto(p, clavesAnuncio) : 0;
-    resultados.push({ p, sirven, puntaje, puntajeTexto, tallaConfirmada, afin });
+    resultados.push({ p, sirven, puntaje, puntajeTexto, tallaConfirmada, afin, pos: f.soloHandles ? f.soloHandles.get(p.handle) : 0 });
   }
 
   /* Lo que se parece poco a lo pedido, comparado con lo que mas se parece, se
@@ -798,7 +924,8 @@ function buscar(productos, f) {
      El 16 de diciembre de 2026, ya con la busqueda dentro de la marca, a
      quien pregunto "que piezas tienen" de la coleccion le salieron tres
      bolsos de $1.900.000, que eran lo mas nuevo, y no los conjuntos del video. */
-  alCaso.sort((a, b) => b.puntaje - a.puntaje || b.afin - a.afin || b.p.desde - a.p.desde);
+  /* Dentro de una landing manda el orden en que el equipo puso las piezas. */
+  alCaso.sort((a, b) => b.puntaje - a.puntaje || (f.soloHandles ? a.pos - b.pos : 0) || b.afin - a.afin || b.p.desde - a.p.desde);
   return alCaso;
 }
 
@@ -908,8 +1035,29 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
     };
   }
 
+  /* La landing del anuncio, si tiene. Manda sobre todo lo demas: con landing
+     no se mira la marca ni se sale a otras piezas, ni aunque el modelo lo pida. */
+  const manejo = manejoDeColeccion(filtros.anuncio && filtros.anuncio.coleccion, dominio);
+  let soloHandles = null;
+  if (manejo) {
+    let handles = null;
+    try { handles = await conTiempo(coleccionDe(dominio, token, manejo), ESPERA_CLIENTE_MS); }
+    catch (e) { console.warn(`[catalogo] no pude leer la coleccion ${manejo}:`, e.message); }
+    if (handles && handles.length) soloHandles = new Map(handles.map((h, i) => [h, i]));
+    else {
+      /* No se sabe cuales son las piezas del anuncio. Mostrar cualquier cosa
+         de la tienda es justo lo que no se quiere. */
+      return {
+        items: [], coleccion: manejo,
+        texto: 'En este momento no pude consultar las piezas del anuncio por el que llegó esta persona. ' +
+               'No le muestres piezas de otra parte de la tienda. Dile que le confirmas con el equipo qué hay disponible ' +
+               'de lo que vio y pasa la conversación a una persona.',
+      };
+    }
+  }
+
   /* De que marca es el anuncio por el que llego la persona, si llego por uno. */
-  const delAnuncio = marcasDelAnuncio(filtros.anuncio, productos, dominio);
+  const delAnuncio = soloHandles ? { unica: null, todas: [] } : marcasDelAnuncio(filtros.anuncio, productos, dominio);
   const marca = !filtros.fueraDelAnuncio && delAnuncio.unica ? delAnuncio.unica : null;
   const textoAnuncio = (filtros.anuncio && filtros.anuncio.muestra) || '';
   const pedido = leerPedido(filtros.texto, filtros.color);
@@ -930,7 +1078,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
   };
   const laNombro = p => palabrasPropias(p).some(w =>
     pedido.claves.some(k => mismaPalabra(k, w) && cuantasLaTienen(k) <= NOMBRE_PROPIO_MAX));
-  const buscarNuevo = f => buscar(productos, f).filter(r => {
+  const buscarNuevo = f => buscar(productos, { ...f, soloHandles }).filter(r => {
     if (!yaVistas.has(enFrase(r.p.titulo).trim())) return true;
     if (laNombro(r.p)) return true;
     if (!repetidas.some(x => x.p.handle === r.p.handle)) repetidas.push(r);
@@ -949,7 +1097,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
      pidio. Devuelve null si el problema no es el color. */
   const sinEseColor = () => {
     if (!pedido.colores.length) return null;
-    const enOtros = buscar(productos, { ...filtros, sinColor: true, ...(marca ? { soloMarca: marca.plano } : {}) });
+    const enOtros = buscar(productos, { ...filtros, soloHandles, sinColor: true, ...(marca ? { soloMarca: marca.plano } : {}) });
     if (!enOtros.length) return null;
     const pedidos = pedido.colores.map(c => c.nombre).join(' o ');
     const hay = [...new Set(enOtros.flatMap(r => r.sirven.map(v => v.color)).filter(Boolean))].slice(0, 6);
@@ -959,6 +1107,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
              (hay.length ? `Sí aparece en otros colores: ${hay.join(', ')}. ` : 'Sí aparecen piezas parecidas, pero sin el color cargado. ') +
              `No le mandes esas como si fueran lo que pidió ni digas que alguna es ${pedidos}. ` +
              (marca ? 'No le muestres piezas de otras marcas por tu cuenta. ' : '') +
+             (soloHandles ? 'Solo puedes mostrarle piezas del anuncio por el que llegó. ' : '') +
              `Dile con franqueza que en ${pedidos} no te aparece ahora, que no todo lo de la tienda está en la página, ` +
              'y pregúntale si quiere ver otro color o si prefiere que una persona del equipo lo confirme en la tienda.',
     };
@@ -990,6 +1139,49 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
                'No le muestres piezas de otras marcas por tu cuenta. Dile que le confirmas con el equipo qué hay de ' +
                `${marca.nombre} y pasa la conversación a una persona, o pregúntale si quiere ver algo parecido de otras marcas. ` +
                'Solo si te dice que sí, vuelve a buscar con otras_marcas en true.',
+      };
+    }
+  } else if (soloHandles) {
+    const nombreAnuncio = (filtros.anuncio && (filtros.anuncio.titular || filtros.anuncio.nombre)) || 'por el que llegó';
+    const todoLoDelAnuncio = () => buscarNuevo({ ...filtros, texto: '', color: '', talla: filtros.talla, textoAnuncio });
+    if (filtros.soloDelAnuncio) {
+      /* Pidio ver lo del anuncio en general: "que queda", "todo", "el catalogo". */
+      crudos = todoLoDelAnuncio();
+      encabezado = `Estas son piezas del anuncio "${nombreAnuncio}", en el orden en que el equipo las puso.`;
+    } else {
+      crudos = buscarNuevo({ ...filtros, textoAnuncio });
+      encabezado = `Esta persona llegó por el anuncio "${nombreAnuncio}" y busqué solo entre las piezas de ese anuncio.`;
+      if (!crudos.length && !repetidas.length) {
+        const r = sinEseColor(); if (r) return r;
+        /* Dentro del anuncio no hay nada asi. Si en el resto de la tienda si,
+           la persona esta pidiendo otra cosa: no se le manda nada. Si en
+           ninguna parte hay, fue una forma general de preguntar. */
+        const afuera = buscar(productos, { ...filtros });
+        if (afuera.length) {
+          console.log(`[catalogo] coleccion ${manejo}: lo que pidio no esta entre las piezas del anuncio`);
+          return {
+            items: [], coleccion: manejo,
+            texto: 'Lo que pidió NO está entre las piezas del anuncio por el que llegó, y a quien llega por ese anuncio ' +
+                   'solo se le muestran esas piezas. No busques de nuevo ni le ofrezcas nada de otra parte de la tienda. ' +
+                   'Dile con franqueza que eso no hace parte de lo que tienes para mostrarle por aquí, y dale a escoger: ' +
+                   'ver lo que sí hay del anuncio (nombra dos o tres tipos de pieza de la lista que tienes arriba) ' +
+                   'o que una persona del equipo le ayude con lo que busca. Si escoge lo segundo, pasa la conversación a una persona.',
+          };
+        }
+        crudos = todoLoDelAnuncio();
+        if (crudos.length) {
+          encabezado = `Con esas palabras no encontré nada, así que estas son piezas del anuncio "${nombreAnuncio}". ` +
+            'No le digas que son lo que pidió: preséntalas como lo que hay del anuncio y pregúntale cuál fue la que vio.';
+        }
+      }
+    }
+    if (!crudos.length && repetidas.length) return soloRepetidas();
+    if (!crudos.length) {
+      return {
+        items: [], coleccion: manejo,
+        texto: 'De las piezas del anuncio por el que llegó no aparece ninguna disponible en la página con lo que pidió. ' +
+               'Eso no quiere decir que no estén en la tienda. No le muestres piezas de otra parte. ' +
+               'Dile que le confirmas con el equipo y pasa la conversación a una persona.',
       };
     }
   } else {
@@ -1031,7 +1223,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
      lo que mas se parece a lo pedido y lo que se ve en el anuncio siguen
      yendo antes. */
   const tiendaAnuncio = sinTildes((filtros.anuncio && filtros.anuncio.tienda) || '').trim();
-  if (tiendaAnuncio) {
+  if (tiendaAnuncio && !soloHandles) {   /* en una landing manda el orden del equipo */
     const alla = r => (sedesDeLaPieza(r).some(sd => sinTildes(sd).trim() === tiendaAnuncio) ? 1 : 0);
     candidatas.sort((a, b) => b.puntaje - a.puntaje || b.afin - a.afin || alla(b) - alla(a));
   }
@@ -1075,11 +1267,17 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
                 'dilo claro al nombrarla, para que no vaya a buscarla donde no está.');
   }
 
-  return { items, marca: marca ? marca.nombre : null,
+  if (soloHandles) {
+    avisos.push('A quien llega por este anuncio solo se le muestran piezas del anuncio. No busques ni ofrezcas nada por fuera, ' +
+                'aunque te lo pida: si quiere otra cosa, pasa la conversación a una persona del equipo.');
+  }
+
+  return { items, marca: marca ? marca.nombre : null, coleccion: soloHandles ? manejo : null,
            texto: paraElModelo(items, normTalla(filtros.talla), encabezado, avisos) };
 }
 
-module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos, maxPiezas };
+module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos, maxPiezas,
+                   manejoDeColeccion, piezasDeColeccion, linkDeColeccion };
 
 /* Expuesto para probar la logica pura sin red ni base de datos. */
 module.exports._test = {
@@ -1088,4 +1286,7 @@ module.exports._test = {
   marcasEnTexto, marcasDelAnuncio, linkDe, leerPedido, colorDe, palabrasPropias, maxPiezas,
   /* Para probar buscarEnTienda sin red: deja un catalogo ya cargado. */
   ponerCatalogo: (dominio, productos) => cache.set(dominio, { ts: Date.now(), productos }),
+  ponerColeccion: (dominio, manejo, handles) => colecciones.set(dominio + '/' + manejo, { ts: Date.now(), handles }),
+  olvidarColecciones: () => colecciones.clear(),
+  manejoDeColeccion, coleccionDe,
 };

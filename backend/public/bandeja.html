@@ -128,6 +128,10 @@
   .an-cuerpo.todo{display:block}
   .an-muestra{margin-top:4px}
   .an-muestra.falta{color:var(--terra)}
+  .an-landing{margin-top:3px}
+  .an-landing.falta{opacity:.7}
+  .an-form input{width:100%;margin-top:6px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff;color:inherit}
+  .an-nota{font-size:12px;opacity:.75;margin-top:3px}
   .an-acc{display:flex;gap:14px;align-items:center;margin-top:5px;flex-wrap:wrap}
   .an-acc a,.an-acc button{font-size:13px;font-weight:700;color:var(--navy);background:none;border:none;padding:4px 0;text-decoration:underline}
   .an-form textarea{width:100%;margin-top:5px;padding:9px 10px;border:1px solid var(--line);border-radius:10px;font-size:16px;font-family:inherit;resize:vertical;min-height:64px;background:#fff}
@@ -629,6 +633,9 @@ function cargarMedia(){
    Eso ultimo lo escribe cualquiera del equipo una vez y lo ven todos, en
    todas las conversaciones que lleguen por ese anuncio. */
 let firmaAnuncio = '', EDITANDO = false, ANUNCIO = null;
+/* El enlace de la landing lo arma el servidor, hacia la tienda de la empresa.
+   Aqui solo se acepta si es https. */
+function enlaceLanding(u){ return /^https:\/\/[a-z0-9.-]+\/collections\/[a-z0-9-]+$/.test(String(u||'')) ? u : ''; }
 function pintarAnuncio(a){
   if(EDITANDO) return;                       // no se le borra lo que esta escribiendo
   const caja = $('hiloAnuncio');
@@ -644,8 +651,10 @@ function pintarAnuncio(a){
       <div class="an-nombre">${esc(titulo)}</div>
       ${a.cuerpo ? `<div class="an-cuerpo" id="anCuerpo">${esc(a.cuerpo)}</div>` : ''}
       ${a.id ? `<div class="an-muestra${a.muestra ? '' : ' falta'}">${a.muestra ? '<b>Muestra:</b> ' + esc(a.muestra) : 'Nadie ha escrito todavía qué piezas se ven en este anuncio.'}</div>` : ''}
+      ${a.id ? `<div class="an-landing${a.coleccion ? '' : ' falta'}">${a.coleccion ? '<b>Landing:</b> Pris solo muestra las piezas de esta landing.' : 'Este anuncio no tiene landing: Pris busca en toda la tienda.'}</div>` : ''}
       <div class="an-acc">
         ${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">Ver el anuncio</a>` : ''}
+        ${a.coleccion && enlaceLanding(a.landing) ? `<a href="${esc(enlaceLanding(a.landing))}" target="_blank" rel="noopener noreferrer">Ver la landing</a>` : ''}
         ${a.id ? `<button id="anEditar">${a.muestra ? 'Corregir qué muestra' : 'Escribir qué muestra'}</button>` : ''}
       </div>
     </div>`;
@@ -660,10 +669,14 @@ $('hiloAnuncio').addEventListener('click', async e=>{
     EDITANDO = true;
     const txt = caja.querySelector('.an-txt');
     txt.querySelector('.an-muestra').remove(); txt.querySelector('.an-acc').remove();
+    const l = txt.querySelector('.an-landing'); if(l) l.remove();
     const f = document.createElement('div'); f.className = 'an-form';
     f.innerHTML = `<textarea id="anTexto" maxlength="600" placeholder="Las piezas que se ven, en orden. Ej.: vestido verde de Mawina, bolso tejido de Vesper, aretes dorados de Ágata"></textarea>
+      <input id="anLanding" type="text" maxlength="400" autocomplete="off" placeholder="Enlace de la landing de este anuncio en casaprecis.com (opcional)">
+      <div class="an-nota">Si el anuncio tiene landing, Pris solo muestra las piezas que estén en ella.</div>
       <div class="an-acc"><button class="principal" id="anGuardar">Guardar</button><button id="anCancelar">Cancelar</button></div>`;
     txt.appendChild(f);
+    $('anLanding').value = ANUNCIO.coleccion ? enlaceLanding(ANUNCIO.landing) : '';
     const t = $('anTexto'); t.value = ANUNCIO.muestra || ''; t.focus();
     return;
   }
@@ -671,10 +684,17 @@ $('hiloAnuncio').addEventListener('click', async e=>{
   if(e.target.id === 'anGuardar' && ANUNCIO && ANUNCIO.id){
     const btn = e.target; btn.disabled = true;
     const muestra = $('anTexto').value.trim();
+    const landing = $('anLanding') ? $('anLanding').value.trim() : null;
+    /* La landing solo viaja si la tocaron: asi, mientras la base no tenga ese
+       campo, guardar "que muestra" sigue funcionando como siempre. */
+    const antes = ANUNCIO.coleccion ? enlaceLanding(ANUNCIO.landing) : '';
+    const body = {muestra};
+    if(landing !== null && landing !== antes) body.coleccion = landing;
     try{
-      await api('/api/whatsapp/anuncios/' + encodeURIComponent(ANUNCIO.id), {method:'PUT', body:{muestra}});
+      const r = await api('/api/whatsapp/anuncios/' + encodeURIComponent(ANUNCIO.id), {method:'PUT', body});
       EDITANDO = false; firmaAnuncio = '';
-      pintarAnuncio({...ANUNCIO, muestra: muestra || null});
+      const conLanding = body.coleccion !== undefined ? {coleccion: (r && r.coleccion) || null, landing: (r && r.landing) || null} : {};
+      pintarAnuncio({...ANUNCIO, muestra: muestra || null, ...conLanding});
       toast('Guardado. Lo ve todo el equipo en las conversaciones de este anuncio.');
     }catch(err){ toast('No se guardó: ' + err.message); btn.disabled = false; }
   }

@@ -573,6 +573,51 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
      'cuando ya vio todo lo que hay, no se le repite ninguna');
 
   /* ---------------------------------------------------------------- */
+  /* 19 de diciembre de 2026: cada anuncio con su landing. A quien llega por
+     el anuncio solo se le muestran las piezas de esa landing. */
+  console.log('\n19 de diciembre: la landing del anuncio');
+  const deG2 = texto => entrante(texto, { referral: {
+    source_type: 'ad', source_id: G2, headline: 'Lo que llegó esta semana a la Calle 79',
+    body: 'Esto es lo que acaba de entrar a la Calle 79, y de casi todo hay pocas unidades.' } });
+  const conLanding = () => {
+    limpiar();
+    BASE.wa_config[0].catalogo = { shopify: 'tienda-de-prueba.com', utm: { campaign: 'pris-whatsapp' } };
+    BASE.wa_anuncios.push({ company_id: EMPRESA, anuncio_id: G2, tipo: 'ad', nombre: 'Lo que llegó esta semana (G2)', tienda: 'Calle 79',
+                            muestra: 'chal gris, pareo azul', coleccion: 'landing-de-prueba' });
+    cat.ponerColeccion('tienda-de-prueba.com', 'landing-de-prueba', ['chal-heliconia', 'pareo-flor-amazona']);
+  };
+  const resultadoBusqueda = () => JSON.stringify(MODELO[1].messages[MODELO[1].messages.length - 1].content);
+
+  conLanding(); modelo.busca = { que: 'lo del anuncio', del_anuncio: true }; modelo.texto = 'Mira estas dos, ¿cuál fue la que viste?';
+  await atender(deG2('Hola, vi lo que llegó esta semana a la Calle 79 y quiero saber qué queda.'));
+  ok(fotos().length === 2 && /CHAL DE LANA HELICONIA/.test(fotos()[0]) && /PAREO FLOR AMAZONA/.test(fotos()[1]),
+     'a quien llega por el anuncio le salen las piezas de su landing, en el orden de la landing');
+  const sysL = MODELO[0].system;
+  ok(/LAS PIEZAS DE ESE ANUNCIO/.test(sysL) && /CHAL DE LANA HELICONIA \(Manuela Cabrales, \$200\.000\)/.test(sysL) && /Son las ÚNICAS que le puedes mostrar/.test(sysL),
+     'el asistente lee los nombres reales de las piezas del anuncio antes de contestar');
+  ok(/https:\/\/tienda-de-prueba\.com\/collections\/landing-de-prueba\?utm_source=whatsapp/.test(sysL), 'y tiene el enlace de la landing para quien pide "el catálogo"');
+  ok(MODELO[0].tools.find(h => h.name === 'buscar_producto').input_schema.properties.del_anuncio, 'la busqueda tiene como pedir "lo del anuncio"');
+  ok(!/—|–/.test(sysL.slice(sysL.indexOf('DE DÓNDE VIENE'))), 'y nada de eso lleva guion largo');
+
+  conLanding(); modelo.busca = { que: 'anillo' }; modelo.texto = 'Eso no lo tengo por aquí.';
+  await atender(deG2('¿Tienen anillos?'));
+  ok(fotos().length === 0 && /NO está entre las piezas del anuncio/.test(resultadoBusqueda()),
+     'si pide algo que no es del anuncio no le llega ninguna foto, aunque en la tienda si haya');
+
+  conLanding(); modelo.busca = { que: 'anillo', otras_marcas: true };
+  await atender(deG2('Muéstrame anillos de otras marcas'));
+  ok(fotos().length === 0, 'y no hay forma de salirse de la landing desde la conversacion');
+
+  conLanding(); BASE.wa_anuncios[0].coleccion = null; modelo.busca = { que: 'anillo' }; modelo.texto = 'Mira este.';
+  await atender(deG2('¿Tienen anillos?'));
+  ok(fotos().length === 1 && /ANILLO FLOR/.test(fotos()[0]) && !/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system),
+     'un anuncio sin landing sigue buscando en toda la tienda, como antes');
+
+  conLanding(); BASE.wa_anuncios[0].coleccion = '../../admin'; modelo.busca = { que: 'anillo' };
+  await atender(deG2('¿Tienen anillos?'));
+  ok(!/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system) && !/admin/.test(MODELO[0].system), 'un valor raro en la landing se ignora y no llega al asistente');
+
+  /* ---------------------------------------------------------------- */
   console.log('\nSeguimiento a quien dejo de responder (viene apagado)');
   ok(T.seguimientoActivo({}) === false && T.seguimientoActivo({ WHATSAPP_SEGUIMIENTO: '0' }) === false && T.seguimientoActivo({ WHATSAPP_SEGUIMIENTO: '1' }) === true,
      'solo se prende con WHATSAPP_SEGUIMIENTO=1');

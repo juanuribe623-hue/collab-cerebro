@@ -2,6 +2,7 @@ const { _test } = require('./routes/_catalogo');
 const { normalizar, normalizarGQL, buscar, normTalla, indiceOpcion, dominioValido, tokenDe, limpio, paraElModelo } = _test;
 
 let fallos = 0;
+const callado = async fn => { const g = { error: console.error, warn: console.warn }; console.error = console.warn = () => {}; try { return await fn(); } finally { Object.assign(console, g); } };
 const ok = (c, msg) => { if (!c) { console.log('  FALLA  ' + msg); fallos++; } else console.log('  ok     ' + msg); };
 
 /* Productos de mentira con las rarezas reales del catalogo de Casa Precis */
@@ -398,6 +399,60 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
   ok(sinAnuncio.items[0].titulo === 'BLUSA HALO', 'quien no llego por un anuncio las ve en el orden de siempre');
   global.fetch = fetchReal; delete process.env.SHOPIFY_STOREFRONT_TOKEN;
   ponerCatalogo('casaprecis.com', tienda);
+
+  /* ---------------------------------------------------------------- */
+  /* 19 de diciembre de 2026: Casa Precis armo una landing por anuncio.
+     Regla de Juan: a quien llega por ese anuncio, solo esas piezas. */
+  console.log('\n19 de diciembre: la landing del anuncio');
+  const { manejoDeColeccion, ponerColeccion, olvidarColecciones } = _test;
+  ok(manejoDeColeccion('https://casaprecis.com/collections/regalo-sin-talla?_pos=1&_psq=regalo+sin+talla&_psid=8e47f834b&_ss=e', D) === 'regalo-sin-talla',
+     'del enlace que pega el equipo se saca el nombre de la coleccion');
+  ok(manejoDeColeccion('https://www.casaprecis.com/en/collections/you-won-t-find-this-back-home', D) === 'you-won-t-find-this-back-home' &&
+     manejoDeColeccion('tres-planes-tres-looks', D) === 'tres-planes-tres-looks', 'sirve con www, con idioma en la ruta o solo con el nombre');
+  ok(manejoDeColeccion('https://otra-tienda.com/collections/regalo-sin-talla', D) === null &&
+     manejoDeColeccion('https://casaprecis.com.malo.com/collections/x', D) === null &&
+     manejoDeColeccion('https://casaprecis.com/products/blusa', D) === null &&
+     manejoDeColeccion('../../admin', D) === null && manejoDeColeccion('', D) === null,
+     'un enlace de otro sitio, de un producto o mal formado no se acepta');
+
+  /* La landing: tres piezas del anuncio, en el orden que les dio el equipo.
+     En la tienda hay ademas un set mas nuevo y un vestido que no son del anuncio. */
+  ponerCatalogo('casaprecis.com', tienda);
+  ponerColeccion('casaprecis.com', 'lo-que-llego', ['bolso-flecos', 'set-vinotinto', 'chal-heliconia', 'ya-no-existe']);
+  const anuncioL = { ...anuncioG2, coleccion: 'lo-que-llego' };
+  const tit2 = r => r.items.map(i => i.titulo).join(' · ');
+
+  const setL = await buscarEnTienda(cfg, { texto: 'conjunto', anuncio: anuncioL });
+  ok(tit2(setL) === 'SET VINOTINTO' && setL.coleccion === 'lo-que-llego', 'con landing, pedir un conjunto trae solo el del anuncio y no el set mas nuevo de la tienda');
+  ok(/busqué solo entre las piezas de ese anuncio/.test(setL.texto) && /solo se le muestran piezas del anuncio/.test(setL.texto),
+     'y al asistente se le dice que no se salga de esas piezas');
+  const fueraL = await buscarEnTienda(cfg, { texto: 'vestido de fiesta', anuncio: anuncioL });
+  ok(fueraL.items.length === 0 && /NO está entre las piezas del anuncio/.test(fueraL.texto) && /persona del equipo/.test(fueraL.texto),
+     'si pide algo que existe en la tienda pero no en la landing, no se le manda nada: se le ofrece una persona');
+  const forzado = await buscarEnTienda(cfg, { texto: 'vestido', anuncio: anuncioL, fueraDelAnuncio: true });
+  ok(forzado.items.length === 0, 'ni aunque el asistente pida salirse: con landing no hay salida al resto de la tienda');
+  const todoL = await buscarEnTienda(cfg, { texto: 'lo del anuncio', anuncio: anuncioL, soloDelAnuncio: true });
+  ok(tit2(todoL) === 'BOLSO FLECOS NEGRO · SET VINOTINTO', 'cuando pide ver lo del anuncio, salen sus piezas en el orden de la landing');
+  const masL = await buscarEnTienda(cfg, { texto: 'lo del anuncio', anuncio: anuncioL, soloDelAnuncio: true, yaMostradas: todoL.items.map(i => i.titulo) });
+  ok(tit2(masL) === 'CHAL DE LANA HELICONIA', 'y si pide mas, sigue con las que faltan');
+  const finL = await buscarEnTienda(cfg, { texto: 'lo del anuncio', anuncio: anuncioL, soloDelAnuncio: true, yaMostradas: ['BOLSO FLECOS NEGRO', 'SET VINOTINTO', 'CHAL DE LANA HELICONIA'] });
+  ok(finL.items.length === 0 && /ya le mostraste/.test(finL.texto), 'cuando ya vio toda la landing no se repite ni se rellena con otra cosa');
+  const vagoL = await buscarEnTienda(cfg, { texto: 'qué queda de todo eso', anuncio: anuncioL });
+  ok(tit2(vagoL) === 'BOLSO FLECOS NEGRO · SET VINOTINTO' && /piezas del anuncio/.test(vagoL.texto), 'una pregunta general tambien cae en las piezas de la landing');
+  const colorL = await buscarEnTienda(cfg, { texto: 'bolso rojo', anuncio: anuncioL });
+  ok(colorL.items.length === 0 && /En color rojo no encontré nada/.test(colorL.texto) && /Solo puedes mostrarle piezas del anuncio/.test(colorL.texto),
+     'si el color que pide no esta en la landing, se le dice, sin ir a buscarlo afuera');
+  const sinLanding = await buscarEnTienda(cfg, { texto: 'conjunto', anuncio: anuncioG2 });
+  ok(sinLanding.items.length === 2 && !sinLanding.coleccion, 'un anuncio sin landing sigue como antes');
+
+  /* La tienda no responde y no hay copia: no se sabe cuales son las piezas. */
+  olvidarColecciones();
+  const fetchAntes = global.fetch;
+  global.fetch = async () => ({ ok: false, status: 401, text: async () => 'no', json: async () => ({}) });
+  const caida = await callado(() => buscarEnTienda(cfg, { texto: 'conjunto', anuncio: anuncioL }));
+  ok(caida.items.length === 0 && /no pude consultar las piezas del anuncio/.test(caida.texto) && /No le muestres piezas de otra parte/.test(caida.texto),
+     'si no se puede leer la landing, no se muestra cualquier cosa: se pasa a una persona');
+  global.fetch = fetchAntes;
 
   console.log(fallos ? `\n${fallos} FALLAS\n` : '\nTodo pasa.\n');
   process.exit(fallos ? 1 : 0);

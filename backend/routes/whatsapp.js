@@ -85,6 +85,17 @@ function textoDeOrigen(origen) {
     vio ? `Lo que vio antes de escribirte: "${vio}"` : null,
     origen.tienda ? `Ese anuncio es de la tienda ${origen.tienda}.` : null,
     origen.muestra ? `Las piezas que se ven en ese anuncio: ${origen.muestra}` : null,
+    /* 19 de diciembre de 2026: Casa Precis armo una landing por anuncio y
+       Juan fijo la regla: a quien llega por ese anuncio, solo esas piezas. */
+    origen.piezas && origen.piezas.length
+      ? 'LAS PIEZAS DE ESE ANUNCIO que están hoy en la página, con su nombre real: ' + origen.piezas.join('; ') + '. ' +
+        'Son las ÚNICAS que le puedes mostrar a esta persona. Si lo que describe se parece a una de ellas, es esa: búscala por ese nombre. ' +
+        'Si pide algo que no está en esa lista, no se lo busques en el resto de la tienda: dile que eso no hace parte de lo que tienes para mostrarle por aquí y ofrécele pasarla con una persona del equipo.'
+      : null,
+    origen.coleccion
+      ? 'Cuando quiera ver lo del anuncio en general ("qué queda", "muéstrame todo") usa buscar_producto con del_anuncio en true.' +
+        (origen.landing ? ` Si pide "el catálogo" o verlo todo junto, puedes mandarle este enlace, que tiene solo las piezas del anuncio: ${origen.landing}` : '')
+      : null,
     'Ya vio esa oferta y por eso está escribiendo. No la saludes como si llegara',
     'de cero ni le preguntes en qué le puedes ayudar: retoma eso de una y sé',
     'concreta. Lo que tienes que lograr es que pase por la tienda, no que se',
@@ -394,6 +405,7 @@ const HERRAMIENTA_CATALOGO = {
       talla:      { type: 'string', description: 'Solo si la dijo: S, M, L, XS, 38, unica' },
       color:      { type: 'string', description: 'El color, si lo dijo: blanco, negro, vinotinto. Pásalo siempre que lo diga: es lo único que hace que la búsqueda traiga piezas de ese color' },
       precio_max: { type: 'number', description: 'Presupuesto maximo en pesos, solo si lo dijo' },
+      del_anuncio: { type: 'boolean', description: 'Ponlo en true cuando la persona llegó por un anuncio y quiere ver lo de ese anuncio en general, sin pedir una pieza puntual: "qué queda", "muéstrame todo", "qué más hay". En que escribe "lo del anuncio"' },
       otras_marcas: { type: 'boolean', description: 'Ponlo en true SOLO si la persona llegó por el anuncio de una marca y pidió ver otras marcas, o aceptó que le muestres alternativas. Si no, no lo mandes' },
     },
     required: ['que'],
@@ -561,6 +573,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
             /* De cual anuncio llego, para no salirse de la marca anunciada. */
             anuncio: origen && origen.tipo ? origen : null,
             fueraDelAnuncio: inp.otras_marcas === true,
+            soloDelAnuncio: inp.del_anuncio === true,
             /* Lo que ya vio en esta conversacion no se le manda otra vez. */
             yaMostradas,
           });
@@ -571,6 +584,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
             (inp.color ? ` ${inp.color}` : '') +
             (inp.precio_max ? ` hasta ${inp.precio_max}` : '') +
             (r.marca ? ` solo ${r.marca}` : '') +
+            (r.coleccion ? ` solo la landing ${r.coleccion}` : '') +
             (inp.otras_marcas === true ? ' (pidio otras marcas)' : '') +
             ` -> ${r.items.length} resultado(s)`);
           /* Solo se envian fotos de la ultima busqueda que trajo algo: si el
@@ -898,6 +912,8 @@ async function anuncioDelChat(companyId, chat) {
     titular: ficha.titular || chat.origen_titular || null, cuerpo,
     url: enlaceDeMeta(ficha.url), miniatura: imagenDeMeta(ficha.miniatura),
     muestra: ficha.muestra || null,
+    /* La landing del anuncio en la tienda: el nombre de la coleccion. */
+    coleccion: ficha.coleccion || null,
   };
 }
 
@@ -921,11 +937,32 @@ async function origenParaElAsistente(companyId, chat, origen) {
       cuerpo:  (origen && origen.cuerpo)  || textoDeAnuncio(a.cuerpo),
       tienda:  textoDeAnuncio(a.tienda),
       muestra: String(a.muestra || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600),
+      coleccion: /^[a-z0-9][a-z0-9-]{0,99}$/.test(String(a.coleccion || '')) ? a.coleccion : null,
     };
   } catch (e) {
     console.warn('[wa anuncio] no se pudo leer la ficha para el asistente:', e.message);
     return origen || null;
   }
+}
+
+/**
+ * Si el anuncio tiene landing, le agrega al origen los nombres reales de sus
+ * piezas y el enlace. Con eso el asistente sabe, antes de buscar, que hay en
+ * el anuncio y como se llama cada cosa. Si la tienda no responde, el origen
+ * sigue igual: la busqueda de todos modos se queda dentro de la landing.
+ */
+async function conLaLanding(cfg, origen) {
+  if (!origen || !origen.coleccion || !cfg || !cfg.catalogo) return origen;
+  const manejo = catalogo.manejoDeColeccion(origen.coleccion, cfg.catalogo.shopify);
+  if (!manejo) return { ...origen, coleccion: null };
+  const completo = { ...origen, coleccion: manejo, landing: catalogo.linkDeColeccion(cfg.catalogo.shopify, manejo, cfg.catalogo.utm) };
+  try {
+    const piezas = await catalogo.piezasDeColeccion(cfg.catalogo, manejo);
+    if (piezas && piezas.length) {
+      completo.piezas = piezas.slice(0, 40).map(x => `${x.titulo} (${x.marca}, ${catalogo.pesos(x.precioMin)})`);
+    }
+  } catch (e) { console.warn('[wa landing] no pude traer las piezas del anuncio:', e.message); }
+  return completo;
 }
 
 /**
@@ -1257,7 +1294,7 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
 
   let salida;
   try {
-    salida = await correrAsistente(cfg, historial, await origenParaElAsistente(chat.company_id, chat, origen));
+    salida = await correrAsistente(cfg, historial, await conLaLanding(cfg, await origenParaElAsistente(chat.company_id, chat, origen)));
   } catch (e) {
     console.error('[wa asistente]', e.message);
     const causa = await anotarFallo(cfg, chat, e.message);
@@ -1770,8 +1807,11 @@ router.get('/chats/:id', async (req, res) => {
   const ap = aperturaDe();
   const ya = ap ? aperturaEnviada(mensajes, ap.plantilla) : null;
   let anuncio = null;
-  try { anuncio = await anuncioDelChat(req.companyId, chat); }
-  catch (e) { console.warn('[wa anuncio]', e.message); }
+  try {
+    anuncio = await anuncioDelChat(req.companyId, chat);
+    /* El enlace de la landing, para que la bandeja lo pueda abrir. */
+    if (anuncio && anuncio.coleccion) anuncio.landing = await enlaceDeLanding(req.companyId, anuncio.coleccion);
+  } catch (e) { console.warn('[wa anuncio]', e.message); }
 
   res.json({
     chat: {
@@ -1808,6 +1848,14 @@ router.get('/chats/:id', async (req, res) => {
    tienda es y, sobre todo, que piezas se ven. Se escribe una vez y lo ven
    todos en cada conversacion que llegue por ese anuncio. Tambien lo lee el
    asistente. */
+/* El enlace publico de una landing: siempre hacia la tienda configurada. */
+async function enlaceDeLanding(companyId, coleccion) {
+  const cfg = await leerConfig(companyId);
+  const dominio = cfg.catalogo && cfg.catalogo.shopify;
+  const manejo = dominio ? catalogo.manejoDeColeccion(coleccion, dominio) : null;
+  return manejo ? `https://${dominio}/collections/${manejo}` : null;
+}
+
 router.put('/anuncios/:id', async (req, res) => {
   const id = idDeAnuncio(req.params.id);
   if (!id) return res.status(400).json({ error: 'Ese anuncio no existe' });
@@ -1817,6 +1865,18 @@ router.put('/anuncios/:id', async (req, res) => {
   if (b.muestra !== undefined) datos.muestra = texto(b.muestra, 600) || null;
   if (b.nombre  !== undefined) datos.nombre  = texto(b.nombre, 80)   || null;
   if (b.tienda  !== undefined) datos.tienda  = texto(b.tienda, 40)   || null;
+  /* La landing: el equipo pega el enlace de la coleccion y se guarda solo su
+     nombre. Tiene que ser de la tienda de esta empresa. Vacio la quita. */
+  if (b.coleccion !== undefined) {
+    const pegado = texto(b.coleccion, 400);
+    if (!pegado) datos.coleccion = null;
+    else {
+      const cfg = await leerConfig(req.companyId);
+      const manejo = cfg.catalogo ? catalogo.manejoDeColeccion(pegado, cfg.catalogo.shopify) : null;
+      if (!manejo) return res.status(400).json({ error: 'Ese enlace no es de una colección de la tienda. Copia el enlace completo de la landing.' });
+      datos.coleccion = manejo;
+    }
+  }
 
   const { data: ya, error } = await supabase.from('wa_anuncios').select('anuncio_id')
     .eq('company_id', req.companyId).eq('anuncio_id', id).maybeSingle();
@@ -1824,9 +1884,15 @@ router.put('/anuncios/:id', async (req, res) => {
   const r = ya
     ? await supabase.from('wa_anuncios').update(datos).eq('company_id', req.companyId).eq('anuncio_id', id)
     : await supabase.from('wa_anuncios').insert({ company_id: req.companyId, anuncio_id: id, tipo: 'ad', ...datos });
-  if (r.error) return res.status(500).json({ error: 'No se pudo guardar.' });
+  if (r.error) {
+    /* Si falta la columna de la landing, se dice eso y no un error cualquiera. */
+    if (datos.coleccion !== undefined && /coleccion/i.test(r.error.message || '')) {
+      return res.status(503).json({ error: 'Todavía no se puede guardar la landing: falta preparar la base de datos. Avísale a Collab.' });
+    }
+    return res.status(500).json({ error: 'No se pudo guardar.' });
+  }
   anunciosCache.ts = 0;
-  res.json({ ok: true });
+  res.json({ ok: true, coleccion: datos.coleccion, landing: datos.coleccion ? await enlaceDeLanding(req.companyId, datos.coleccion) : null });
 });
 
 /* ------------------------------------------------------------------ */
@@ -2213,5 +2279,5 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          olvidarAnuncios: () => { anunciosCache.ts = 0; },
                          conTildes, tallaDelMensaje,
                          seguimientoQueToca, barrerSeguimientos, SEGUIMIENTOS, seguimientoActivo,
-                         esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas,
+                         esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas, conLaLanding,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };
