@@ -1968,6 +1968,24 @@ router.get('/chats/:id', async (req, res) => {
    tienda es y, sobre todo, que piezas se ven. Se escribe una vez y lo ven
    todos en cada conversacion que llegue por ese anuncio. Tambien lo lee el
    asistente. */
+/**
+ * Comprobacion: cada landing conectada, leida ahora mismo desde este servidor.
+ * Sirve para saber, sin esperar a que escriba un cliente, que el asistente
+ * puede leer las piezas de cada anuncio. Solo lee: no cambia nada.
+ */
+router.get('/landings', async (req, res) => {
+  const cfg = await leerConfig(req.companyId);
+  if (!cfg.catalogo || !cfg.catalogo.shopify) return res.json({ landings: [] });
+  const mapa = await landingsDe(req.companyId);
+  const fichas = await anunciosDe(req.companyId);
+  const salida = [];
+  for (const [id, manejo] of Object.entries(mapa)) {
+    const estado = await catalogo.estadoDeColeccion(cfg.catalogo, manejo);
+    salida.push({ anuncio_id: id, anuncio: (fichas.get(id) || {}).nombre || null, ...estado });
+  }
+  res.json({ landings: salida });
+});
+
 /* El enlace publico de una landing: siempre hacia la tienda configurada. */
 async function enlaceDeLanding(companyId, coleccion) {
   const cfg = await leerConfig(companyId);

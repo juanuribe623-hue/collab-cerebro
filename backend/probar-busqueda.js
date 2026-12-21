@@ -463,6 +463,27 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
   const enMarca = await buscarEnTienda(cfg, { texto: 'el de bolas', anuncio: anuncioMC, piezaPuntual: true });
   ok(enMarca.items.length === 0 && enMarca.dudosa === true, 'en una campaña de marca tampoco se rellena con la coleccion cuando piden una pieza puntual que no aparece');
 
+  /* Una coleccion nueva puede estar en la pagina y todavia no en la API. */
+  console.log('\n21 de diciembre: la landing se lee por dos caminos');
+  const { coleccionDe } = _test; const { estadoDeColeccion } = require('./routes/_catalogo');
+  const fetchDos = global.fetch; const pedidos = [];
+  global.fetch = async (url, opts) => {
+    pedidos.push(String(url).includes('graphql') ? 'api' : 'pagina');
+    if (String(url).includes('graphql')) return { ok: true, status: 200, json: async () => ({ data: { collection: null } }) };
+    return { ok: true, status: 200, json: async () => ({ products: [{ handle: 'set-vinotinto' }, { handle: 'bolso-flecos' }, { handle: 'pieza-que-el-catalogo-no-tiene' }] }) };
+  };
+  olvidarColecciones();
+  const porDos = await callado(() => coleccionDe('casaprecis.com', 'token-de-prueba', 'recien-creada'));
+  ok(porDos.join() === 'set-vinotinto,bolso-flecos,pieza-que-el-catalogo-no-tiene' && pedidos.join() === 'api,pagina',
+     'si la API dice que la coleccion no existe, se lee por la pagina publica antes de darla por vacia');
+  const estado = await callado(() => estadoDeColeccion(cfg, 'recien-creada'));
+  ok(estado.ok === true && estado.en_la_landing === 3 && estado.disponibles === 2 && estado.sin_catalogo === 1 && estado.via === 'página pública' && estado.primeras[0] === 'SET VINOTINTO',
+     'la comprobacion dice cuantas piezas trae la landing, cuantas se pueden mostrar y por donde llegaron');
+  ok((await estadoDeColeccion(cfg, '../../admin')).ok === false, 'y un nombre raro no llega a pedirse a la tienda');
+  global.fetch = async () => ({ ok: false, status: 500, text: async () => 'x', json: async () => ({}), headers: { get: () => null } });
+  olvidarColecciones();
+  global.fetch = fetchDos;
+
   /* La tienda no responde y no hay copia: no se sabe cuales son las piezas. */
   olvidarColecciones();
   const fetchAntes = global.fetch;

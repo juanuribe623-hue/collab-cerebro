@@ -429,20 +429,23 @@ query Coleccion($handle: String!, $cursor: String) {
   }
 }`;
 
-async function cargarColeccion(dominio, token, manejo) {
+/* Por la API de la tienda. Devuelve [] si la API no conoce esa coleccion. */
+async function coleccionPorAPI(dominio, token, manejo) {
   const handles = [];
-  if (token) {
-    let cursor = null;
-    for (let p = 0; p < 4; p++) {
-      const d = await gql(dominio, token, Q_COLECCION, { handle: manejo, cursor });
-      const c = d && d.collection;
-      if (!c) return [];                    /* esa coleccion no existe en la tienda */
-      handles.push(...((c.products && c.products.nodes) || []).map(n => n && n.handle).filter(Boolean));
-      if (!c.products || !c.products.pageInfo || !c.products.pageInfo.hasNextPage) break;
-      cursor = c.products.pageInfo.endCursor;
-    }
-    return handles;
+  let cursor = null;
+  for (let p = 0; p < 4; p++) {
+    const d = await gql(dominio, token, Q_COLECCION, { handle: manejo, cursor });
+    const c = d && d.collection;
+    if (!c) return [];
+    handles.push(...((c.products && c.products.nodes) || []).map(n => n && n.handle).filter(Boolean));
+    if (!c.products || !c.products.pageInfo || !c.products.pageInfo.hasNextPage) break;
+    cursor = c.products.pageInfo.endCursor;
   }
+  return handles;
+}
+
+/* Por la pagina publica de la tienda, la misma que abre cualquier cliente. */
+async function coleccionPorJson(dominio, manejo) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
   try {
@@ -453,6 +456,26 @@ async function cargarColeccion(dominio, token, manejo) {
     const j = await r.json();
     return (Array.isArray(j.products) ? j.products : []).map(x => x && x.handle).filter(Boolean);
   } finally { clearTimeout(t); }
+}
+
+/**
+ * Dos caminos, y el segundo no es un adorno. Una coleccion recien creada
+ * puede estar publicada en la tienda en linea y todavia no en el canal de la
+ * API: la API contesta que no existe aunque cualquiera la abra en la pagina.
+ * Si la API no la trae, se pide por la pagina publica antes de darla por
+ * vacia. Devuelve tambien por cual camino llego, para poder comprobarlo.
+ */
+async function cargarColeccion(dominio, token, manejo) {
+  if (token) {
+    try {
+      const h = await coleccionPorAPI(dominio, token, manejo);
+      if (h.length) return { handles: h, via: 'API de la tienda' };
+      console.warn(`[catalogo] coleccion ${manejo}: la API no la trae, pruebo por la pagina publica`);
+    } catch (e) {
+      console.warn(`[catalogo] coleccion ${manejo}: la API fallo (${e.message}), pruebo por la pagina publica`);
+    }
+  }
+  return { handles: await coleccionPorJson(dominio, manejo), via: 'página pública' };
 }
 
 const colecciones = new Map();   /* dominio/manejo -> { ts, handles } */
@@ -467,9 +490,9 @@ function coleccionDe(dominio, token, manejo) {
   const refrescarla = () => {
     if (colEnVuelo.has(llave)) return colEnVuelo.get(llave);
     const pr = cargarColeccion(dominio, token, manejo)
-      .then(handles => {
-        colecciones.set(llave, { ts: Date.now(), handles });
-        console.log(`[catalogo] coleccion ${manejo}: ${handles.length} piezas`);
+      .then(({ handles, via }) => {
+        colecciones.set(llave, { ts: Date.now(), handles, via });
+        console.log(`[catalogo] coleccion ${manejo}: ${handles.length} piezas via ${via}`);
         return handles;
       })
       .catch(e => {
@@ -502,6 +525,38 @@ async function piezasDeColeccion(cfgCatalogo, manejo) {
   const productos = await conTiempo(catalogoDe(dominio, token), ESPERA_CLIENTE_MS);
   const porHandle = new Map(productos.map(x => [x.handle, x]));
   return handles.map(h => porHandle.get(h)).filter(x => x && x.disponibles.length);
+}
+
+/**
+ * Como esta una landing AHORA, vista desde este servidor: cuantas piezas trae,
+ * cuantas se pueden mostrar y por cual camino llego. Es para comprobar, desde
+ * la bandeja, que el asistente de verdad puede leerla. No usa copia guardada.
+ */
+async function estadoDeColeccion(cfgCatalogo, manejo) {
+  const dominio = cfgCatalogo && cfgCatalogo.shopify;
+  const m = manejoDeColeccion(manejo, dominio);
+  if (!m) return { coleccion: String(manejo || ''), ok: false, error: 'el nombre de la colección no es válido' };
+  const token = tokenDe(cfgCatalogo);
+  try {
+    /* Se lee de nuevo, sin copia. Si sale bien, de paso queda fresca para el
+       asistente; si sale mal, la copia que el tenia no se toca. */
+    const { handles, via } = await cargarColeccion(dominio, token, m);
+    if (handles.length) colecciones.set(dominio + '/' + m, { ts: Date.now(), handles, via });
+    const productos = await conTiempo(catalogoDe(dominio, token), ESPERA_CLIENTE_MS);
+    const porHandle = new Map(productos.map(x => [x.handle, x]));
+    const enCatalogo = (handles || []).map(h => porHandle.get(h)).filter(Boolean);
+    const disponibles = enCatalogo.filter(x => x.disponibles.length);
+    return {
+      coleccion: m, ok: disponibles.length > 0, via,
+      en_la_landing: (handles || []).length,
+      /* piezas de la landing que el catalogo del asistente todavia no conoce */
+      sin_catalogo: (handles || []).length - enCatalogo.length,
+      disponibles: disponibles.length,
+      primeras: disponibles.slice(0, 3).map(x => x.titulo),
+    };
+  } catch (e) {
+    return { coleccion: m, ok: false, error: String(e.message || e).slice(0, 160) };
+  }
 }
 
 /* El enlace de la landing, para cuando la persona pide "el catalogo". */
@@ -1302,7 +1357,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
 }
 
 module.exports = { buscarEnTienda, precalentar, sirveLaBusqueda, pesos, maxPiezas,
-                   manejoDeColeccion, piezasDeColeccion, linkDeColeccion };
+                   manejoDeColeccion, piezasDeColeccion, linkDeColeccion, estadoDeColeccion };
 
 /* Expuesto para probar la logica pura sin red ni base de datos. */
 module.exports._test = {
