@@ -66,8 +66,8 @@ const conPauta = armarSystem(CFG, dePauta);
 const sinOrigen = armarSystem(CFG, null);
 ok(conPauta.includes('DE DÓNDE VIENE ESTA PERSONA'), 'si viene de pauta, el prompt lo dice');
 ok(conPauta.includes('Black Month en Casa Precis'), 'el prompt le cuenta que anuncio vio');
-ok(!conPauta.includes('en qué le puedes ayudar') || conPauta.includes('No la saludes'),
-   'se le pide explicitamente no saludar como si llegara de cero');
+ok(conPauta.includes('Salúdala corto, diciendo') && conPauta.includes('no le preguntes en qué le puedes ayudar'),
+   'se le pide saludar corto y retomar lo que vio, sin preguntarle en que le puede ayudar');
 ok(!sinOrigen.includes('DE DÓNDE VIENE ESTA PERSONA'),
    'sin referral NO se afirma de donde viene: podria ser el segundo mensaje de alguien que si venia de pauta');
 ok(textoDeOrigen(null) === null, 'sin origen no hay bloque');

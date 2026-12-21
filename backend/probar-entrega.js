@@ -581,18 +581,80 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
     body: 'Esto es lo que acaba de entrar a la Calle 79, y de casi todo hay pocas unidades.' } });
   const conLanding = () => {
     limpiar();
-    BASE.wa_config[0].catalogo = { shopify: 'tienda-de-prueba.com', utm: { campaign: 'pris-whatsapp' } };
+    /* La landing de cada anuncio vive en la configuracion de la empresa. */
+    BASE.wa_config[0].catalogo = { shopify: 'tienda-de-prueba.com', utm: { campaign: 'pris-whatsapp' }, landings: { [G2]: 'landing-de-prueba' } };
     BASE.wa_anuncios.push({ company_id: EMPRESA, anuncio_id: G2, tipo: 'ad', nombre: 'Lo que llegó esta semana (G2)', tienda: 'Calle 79',
-                            muestra: 'chal gris, pareo azul', coleccion: 'landing-de-prueba' });
+                            muestra: 'chal gris, pareo azul' });
     cat.ponerColeccion('tienda-de-prueba.com', 'landing-de-prueba', ['chal-heliconia', 'pareo-flor-amazona']);
   };
   const resultadoBusqueda = () => JSON.stringify(MODELO[1].messages[MODELO[1].messages.length - 1].content);
 
-  conLanding(); modelo.busca = { que: 'lo del anuncio', del_anuncio: true }; modelo.texto = 'Mira estas dos, ¿cuál fue la que viste?';
+  /* 21 de diciembre de 2026: el primer mensaje saluda y manda la landing. */
+  conLanding(); modelo.busca = { que: 'lo del anuncio', del_anuncio: true }; modelo.texto = '¿Hay alguna pieza que te haya enganchado?';
   await atender(deG2('Hola, vi lo que llegó esta semana a la Calle 79 y quiero saber qué queda.'));
-  ok(fotos().length === 2 && /CHAL DE LANA HELICONIA/.test(fotos()[0]) && /PAREO FLOR AMAZONA/.test(fotos()[1]),
-     'a quien llega por el anuncio le salen las piezas de su landing, en el orden de la landing');
+  const primero = ENVIOS[0].text.body;
+  ok(/^¡Hola! Soy Pris, tu asistente virtual con inteligencia artificial\. Gabi puede retomar/.test(primero),
+     'el primer mensaje saluda y dice quien escribe, aunque el modelo haya arrancado sin saludar');
+  ok(primero.includes('https://tienda-de-prueba.com/collections/landing-de-prueba?utm_source=whatsapp') && /Aquí puedes ver las piezas de ese anuncio/.test(primero),
+     'y lleva el enlace de la landing del anuncio, aunque el modelo no lo haya puesto');
+  ok(fotos().length === 0 && /En el primer mensaje no se mandan piezas sueltas/.test(resultadoBusqueda()),
+     'en ese primer mensaje no salen piezas sueltas: va el enlace');
+  ok((primero.match(/inteligencia artificial/g) || []).length === 1 && (primero.match(/Gabi/g) || []).length === 1, 'el aviso legal no queda repetido');
   const sysL = MODELO[0].system;
+  ok(/EN TU PRIMER MENSAJE: saluda diciendo quién eres, comparte ese enlace/.test(sysL) && /SI NO ESTÁS SEGURA, NO ADIVINES/.test(sysL),
+     'al asistente se le pide saludar, mandar la landing y no adivinar');
+
+  ENVIOS.length = MODELO.length = 0; modelo.texto = 'Mira estas dos, ¿cuál fue la que viste?';
+  await atender(entrante('Muéstrame qué queda'));
+  ok(fotos().length === 2 && /CHAL DE LANA HELICONIA/.test(fotos()[0]) && /PAREO FLOR AMAZONA/.test(fotos()[1]),
+     'del segundo mensaje en adelante, lo del anuncio sale en el orden de la landing');
+  ok(!/^¡Hola! Soy Pris/.test(ENVIOS[0].text.body) && !ENVIOS[0].text.body.includes('/collections/'), 'y ya no se repite el saludo ni el enlace');
+
+  conLanding(); modelo.busca = null; modelo.texto = 'Hola, qué gusto. Mira las piezas aquí: https://tienda-de-prueba.com/collections/landing-de-prueba?utm_source=whatsapp&utm_medium=asistente&utm_campaign=pris-whatsapp ¿Cuál te gustó?';
+  await atender(deG2('Hola, vi lo que llegó esta semana.'));
+  ok(!/^¡Hola! Soy Pris/.test(ENVIOS[0].text.body) && (ENVIOS[0].text.body.match(/collections\/landing-de-prueba/g) || []).length === 1,
+     'si el modelo ya saludo y ya puso el enlace, no se le agrega nada dos veces');
+
+  conLanding(); modelo.busca = null; modelo.texto = 'Which piece caught your eye?';
+  await atender(deG2('Hi, I saw your ad about Colombian designers and I have a question.'));
+  ok(/^Hi! I'm Pris, an AI virtual assistant\. Gabi from our team/.test(ENVIOS[0].text.body) && /You can see the pieces from that ad here/.test(ENVIOS[0].text.body) &&
+     !/Te escribe Pris/.test(ENVIOS[0].text.body), 'a quien escribe en ingles se le saluda y se le manda la landing en ingles');
+
+  const delicado = 'https://tienda-de-prueba.com/collections/coleccion-de-ocasion-tambien-aqui?utm_source=whatsapp&utm_medium=asistente';
+  ok(T.aFormatoWhatsApp('Mira aqui la coleccion: ' + delicado + '. Tambien esta — aqui: ' + delicado) ===
+     'Mira aquí la colección: ' + delicado + '. También esta, aquí: ' + delicado,
+     'al corregir tildes y guiones los enlaces quedan intactos: uno con "coleccion" en la direccion ya no se daña');
+
+  limpiar(); modelo.texto = 'Encontré dos piezas disponibles.';
+  await atender(entrante('Buenas, tienen vestidos?'));
+  ok(/^¡Hola! Soy Pris/.test(ENVIOS[0].text.body) && !ENVIOS[0].text.body.includes('/collections/'), 'quien no llego por un anuncio tambien recibe el saludo, sin enlace');
+
+  /* "El rosado de bolas": una pieza puntual que no se puede ubicar. */
+  conLanding(); BASE.wa_config[0].catalogo.landings = {}; modelo.busca = { que: 'top rosado', pieza_puntual: true }; modelo.texto = 'Prefiero confirmarla con Gabi antes que mostrarte otra.';
+  await atender(deG2('Hola')); ENVIOS.length = MODELO.length = 0;
+  await atender(entrante('El rosado de bolas'));
+  ok(fotos().length === 0 && /No pude ubicar con certeza la pieza/.test(resultadoBusqueda()) && /No le mandes piezas parecidas/.test(resultadoBusqueda()),
+     'una pieza puntual que no se ubica con certeza no trae ninguna foto parecida');
+  ok(MODELO[0].tools.find(h => h.name === 'buscar_producto').input_schema.properties.pieza_puntual, 'la busqueda tiene como decir que es una pieza puntual');
+
+  conLanding(); BASE.wa_config[0].catalogo.landings = {}; modelo.busca = { que: 'chal heliconia', pieza_puntual: true }; modelo.texto = 'Mira, este es.';
+  await atender(deG2('Hola')); ENVIOS.length = MODELO.length = 0;
+  await atender(entrante('Quiero el chal Heliconia'));
+  ok(fotos().length === 1 && /CHAL DE LANA HELICONIA/.test(fotos()[0]), 'si la persona dice el nombre de la pieza, esa si se le manda');
+
+  /* Una foto: el asistente no la puede ver y tiene que saberlo. */
+  limpiar(); modelo.texto = 'No puedo ver fotos, le paso tu mensaje a Gabi.';
+  await atender({ id: 'wamid.FOTO' + (++nMsg), from: '573001112233', type: 'image', image: { id: 'm1', mime_type: 'image/jpeg' } });
+  const leido = MODELO[0].messages[MODELO[0].messages.length - 1].content;
+  ok(/La persona envió una foto\. Tú no puedes ver fotos/.test(leido), 'cuando mandan una foto, el asistente lee que no la puede ver en vez de un "[imagen]" suelto');
+  ok(T.loQueLeeElModelo({ de: 'cliente', tipo: 'image', texto: 'cuánto vale este' }).includes('Escribió con ella: "cuánto vale este"') &&
+     /nota de voz\. Tú no puedes oírla/.test(T.loQueLeeElModelo({ de: 'cliente', tipo: 'audio', texto: '[nota de voz]' })) &&
+     T.loQueLeeElModelo({ de: 'bot', tipo: 'image', texto: '*BLUSA*' }) === '*BLUSA*',
+     'el texto que acompaña la foto se conserva, y las fotos que manda el asistente se leen igual que antes');
+
+  conLanding(); modelo.busca = { que: 'lo del anuncio', del_anuncio: true }; modelo.texto = 'Mira estas dos.';
+  await atender(deG2('Hola')); ENVIOS.length = MODELO.length = 0;
+  await atender(entrante('Qué queda'));
   ok(/LAS PIEZAS DE ESE ANUNCIO/.test(sysL) && /CHAL DE LANA HELICONIA \(Manuela Cabrales, \$200\.000\)/.test(sysL) && /Son las ÚNICAS que le puedes mostrar/.test(sysL),
      'el asistente lee los nombres reales de las piezas del anuncio antes de contestar');
   ok(/https:\/\/tienda-de-prueba\.com\/collections\/landing-de-prueba\?utm_source=whatsapp/.test(sysL), 'y tiene el enlace de la landing para quien pide "el catálogo"');
@@ -608,12 +670,12 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   await atender(deG2('Muéstrame anillos de otras marcas'));
   ok(fotos().length === 0, 'y no hay forma de salirse de la landing desde la conversacion');
 
-  conLanding(); BASE.wa_anuncios[0].coleccion = null; modelo.busca = { que: 'anillo' }; modelo.texto = 'Mira este.';
+  conLanding(); BASE.wa_config[0].catalogo.landings = {}; modelo.busca = { que: 'anillo' }; modelo.texto = 'Mira este.';
   await atender(deG2('¿Tienen anillos?'));
-  ok(fotos().length === 1 && /ANILLO FLOR/.test(fotos()[0]) && !/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system),
-     'un anuncio sin landing sigue buscando en toda la tienda, como antes');
+  ok(fotos().length === 1 && /ANILLO FLOR/.test(fotos()[0]) && !/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system) && !ENVIOS[0].text.body.includes('/collections/'),
+     'un anuncio sin landing sigue buscando en toda la tienda, como antes, y no manda ningun enlace');
 
-  conLanding(); BASE.wa_anuncios[0].coleccion = '../../admin'; modelo.busca = { que: 'anillo' };
+  conLanding(); BASE.wa_config[0].catalogo.landings = { [G2]: '../../admin', 'no-es-un-id': 'landing-de-prueba' }; modelo.busca = { que: 'anillo' };
   await atender(deG2('¿Tienen anillos?'));
   ok(!/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system) && !/admin/.test(MODELO[0].system), 'un valor raro en la landing se ignora y no llega al asistente');
 

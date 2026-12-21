@@ -1113,12 +1113,30 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
     };
   };
 
+  /* Pidio una pieza concreta que ya vio y no se puede saber cual es. La tienda
+     no guarda estampados ni detalles ("de bolas", "con florecitas"), asi que
+     lo que saliera de una busqueda por palabras seria adivinar. No se manda
+     ninguna. 21 de diciembre de 2026. */
+  const noSeCual = () => {
+    console.log('[catalogo] pieza puntual que no se ubica con certeza: no se envia ninguna');
+    return {
+      items: [], marca: marca ? marca.nombre : null, coleccion: soloHandles ? manejo : null, dudosa: true,
+      texto: 'No pude ubicar con certeza la pieza que describe. La tienda no guarda estampados ni detalles, así que ' +
+             'cualquier pieza que le mandes sería adivinar. No le mandes piezas parecidas ni describas ninguna. ' +
+             (soloHandles ? 'Mándale el enlace de las piezas del anuncio y pregúntale si es alguna de esas. '
+                          : 'Si todavía no lo has hecho, pídele UNA vez el nombre de la pieza o un pantallazo. ') +
+             'Si eso no lo resuelve, dile que prefieres confirmarla antes que mostrarle otra y pasa la conversación ' +
+             'a una persona del equipo, que sí puede ver fotos y revisar en la tienda.',
+    };
+  };
+
   let crudos, encabezado = null;
   if (marca) {
     crudos = buscarNuevo({ ...filtros, soloMarca: marca.plano, textoAnuncio });
     encabezado = `Esta persona llegó por el anuncio de ${marca.nombre}, así que busqué solo dentro de ${marca.nombre}.`;
     if (!crudos.length && repetidas.length) return soloRepetidas();
     if (!crudos.length) { const r = sinEseColor(); if (r) return r; }
+    if (!crudos.length && filtros.piezaPuntual) return noSeCual();
     if (!crudos.length) {
       /* Con esas palabras no hay nada de la marca. Antes de salirse a otras
          marcas, que fue justo el error, se muestran las piezas de ella. */
@@ -1151,6 +1169,7 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
     } else {
       crudos = buscarNuevo({ ...filtros, textoAnuncio });
       encabezado = `Esta persona llegó por el anuncio "${nombreAnuncio}" y busqué solo entre las piezas de ese anuncio.`;
+      if (!crudos.length && !repetidas.length && filtros.piezaPuntual) return noSeCual();
       if (!crudos.length && !repetidas.length) {
         const r = sinEseColor(); if (r) return r;
         /* Dentro del anuncio no hay nada asi. Si en el resto de la tienda si,
@@ -1186,6 +1205,12 @@ async function buscarEnTienda(cfgCatalogo, filtros) {
     }
   } else {
     crudos = buscarNuevo({ ...filtros, marcasPreferidas: delAnuncio.todas.map(m => m.plano), textoAnuncio });
+    /* En toda la tienda hay demasiadas piezas parecidas: una pieza puntual
+       solo se da por ubicada si la persona dijo su nombre. */
+    if (filtros.piezaPuntual) {
+      crudos = crudos.filter(r => laNombro(r.p));
+      if (!crudos.length) return noSeCual();
+    }
   }
 
   if (!crudos.length && repetidas.length) return soloRepetidas();

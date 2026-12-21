@@ -92,14 +92,22 @@ function textoDeOrigen(origen) {
         'Son las ÚNICAS que le puedes mostrar a esta persona. Si lo que describe se parece a una de ellas, es esa: búscala por ese nombre. ' +
         'Si pide algo que no está en esa lista, no se lo busques en el resto de la tienda: dile que eso no hace parte de lo que tienes para mostrarle por aquí y ofrécele pasarla con una persona del equipo.'
       : null,
-    origen.coleccion
-      ? 'Cuando quiera ver lo del anuncio en general ("qué queda", "muéstrame todo") usa buscar_producto con del_anuncio en true.' +
-        (origen.landing ? ` Si pide "el catálogo" o verlo todo junto, puedes mandarle este enlace, que tiene solo las piezas del anuncio: ${origen.landing}` : '')
+    /* 21 de diciembre de 2026: Casa Precis esperaba que Pris mandara la
+       landing para que la persona viera las piezas, y no lo estaba haciendo. */
+    origen.landing
+      ? `EL ENLACE DE LAS PIEZAS DE ESE ANUNCIO: ${origen.landing} . ` +
+        'EN TU PRIMER MENSAJE: saluda diciendo quién eres, comparte ese enlace para que vea las piezas y pregúntale cuál le gustó. ' +
+        'En ese primer mensaje no mandes fotos de piezas, salvo que ya te haya dicho cuál quiere. ' +
+        'Vuelve a mandar el enlace cuando pida "el catálogo", "fotos" o "ver todo", y cuando no logres saber de cuál pieza habla: "mira si es alguna de estas".'
       : null,
-    'Ya vio esa oferta y por eso está escribiendo. No la saludes como si llegara',
-    'de cero ni le preguntes en qué le puedes ayudar: retoma eso de una y sé',
-    'concreta. Lo que tienes que lograr es que pase por la tienda, no que se',
-    'ponga a explorar el catálogo.',
+    origen.coleccion
+      ? 'Después del primer mensaje, si quiere ver lo del anuncio en general ("qué queda", "muéstrame más") usa buscar_producto con del_anuncio en true.'
+      : null,
+    'Ya vio esa oferta y por eso está escribiendo. Salúdala corto, diciendo',
+    'quién eres, y retoma lo que vio: no le preguntes en qué le puedes ayudar.',
+    'Lo que tienes que lograr es que pase por la tienda.',
+    'Quien llega por un anuncio casi siempre pregunta por una pieza concreta que vio:',
+    'cuando busques esa pieza, marca pieza_puntual en true.',
     /* Ajustes del 16 de diciembre de 2026, de la primera revision de
        conversaciones que hizo Casa Precis. */
     'TU PRIMER MENSAJE ES CORTO: máximo dos párrafos breves y UNA sola pregunta concreta.',
@@ -156,6 +164,21 @@ function armarSystem(cfg, origen, ahora = new Date()) {
   partes.push('\nORTOGRAFÍA: escribe en español correcto, con tildes y con signos ' +
     'de apertura (¿ ¡). Nunca uses guion largo (—) ni guion medio (–).');
 
+  /* 21 de diciembre de 2026. Una clienta pidio "el rosado de bolas" y recibio
+     unos tops rosados; otra pidio "el top blanco con florecitas" y recibio dos
+     tops blancos cualquiera. La tienda no guarda estampados ni detalles, asi
+     que una pieza descrita asi no se puede ubicar buscando. Va aqui y no en el
+     guion guardado porque aplica a cualquier empresa. */
+  partes.push('\nSI NO ESTÁS SEGURA, NO ADIVINES\n' +
+    'Mostrar una pieza que no es la que la persona vio es peor que no mostrar ninguna. ' +
+    'Cuando busca una pieza concreta que ya vio (la de un anuncio, la de una foto, "el rosado de bolas"), ' +
+    'marca pieza_puntual en true al buscar. Si la búsqueda no la ubica con certeza, no mandes parecidas ' +
+    'ni digas cómo es una pieza que no conoces. Dile con naturalidad que prefieres confirmarla antes que ' +
+    'mostrarle otra, y pasa la conversación a una persona con pasar_a_humano.\n' +
+    'Si estás fuera del horario de atención, no la dejes en el aire: dile cuándo le responden y déjale algo ' +
+    'útil mientras tanto, como el enlace de las piezas del anuncio si lo tienes, o la dirección y el horario de la tienda.\n' +
+    'No puedes ver fotos ni oír notas de voz. Si te mandan una, dilo con sencillez y pasa la conversación a una persona, que sí las puede ver.');
+
   const deDonde = textoDeOrigen(origen);
   if (deDonde) partes.push('\n' + deDonde);
 
@@ -167,10 +190,43 @@ function armarSystem(cfg, origen, ahora = new Date()) {
 
 /* Salvavidas legal: si el modelo olvida el aviso en el primer mensaje, se agrega.
    No dependemos de que el modelo se acuerde, porque es una obligacion legal. */
+/**
+ * El primer mensaje siempre saluda y dice quien escribe.
+ *
+ * El 21 de diciembre de 2026 Casa Precis mostro dos conversaciones en las que
+ * el asistente arranco sin saludar: "Encontré dos piezas..." y "¿Hay alguna
+ * pieza que te haya enganchado?". El guion lo pide, pero el modelo se lo salta
+ * cuando ademas se le pide ser breve. Igual que el aviso legal: no depende de
+ * que el modelo se acuerde.
+ */
+const YA_SALUDA = /^[\s¡!*_]*(hola|buen[oa]s|hi\b|hello|hey\b|good (morning|afternoon|evening))/i;
+function conSaludo(esPrimero, texto, cfg, loQueEscribio) {
+  if (!esPrimero || YA_SALUDA.test(texto)) return texto;
+  const quien = cfg.nombre_bot || 'el asistente';
+  const humano = cfg.nombre_humano && cfg.nombre_humano !== 'nuestro equipo' ? cfg.nombre_humano : null;
+  const saludo = pareceIngles(loQueEscribio)
+    ? `Hi! I'm ${quien}, an AI virtual assistant.` + (humano ? ` ${humano} from our team can step in whenever you need.` : '')
+    : `¡Hola! Soy ${quien}, tu asistente virtual con inteligencia artificial.` + (humano ? ` ${humano} puede retomar esta conversación cuando lo necesites.` : '');
+  return saludo + '\n\n' + texto;
+}
+
+/**
+ * Si el anuncio tiene landing, el primer mensaje lleva su enlace.
+ * Tampoco depende del modelo: si no lo puso, se agrega.
+ */
+function conEnlaceDeLanding(esPrimero, texto, origen, loQueEscribio) {
+  const enlace = origen && origen.landing;
+  if (!esPrimero || !enlace) return texto;
+  if (texto.includes(enlace.split('?')[0])) return texto;
+  return texto + '\n\n' + (pareceIngles(loQueEscribio)
+    ? `You can see the pieces from that ad here: ${enlace}`
+    : `Aquí puedes ver las piezas de ese anuncio: ${enlace}`);
+}
+
 function conAvisoLegal(esPrimero, texto, cfg) {
   if (!esPrimero) return texto;
   /* tolerante a saltos de linea: el modelo puede partir la frase en dos renglones */
-  const faltaIA     = !/inteligencia\s+artificial/i.test(texto);
+  const faltaIA     = !/inteligencia\s+artificial/i.test(texto) && !/artificial intelligence|\bAI\b/.test(texto);
   const primerNombre = String(cfg.nombre_humano || '').split(' ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const faltaHumano = primerNombre ? !new RegExp(primerNombre, 'i').test(texto) : false;
   if (!faltaIA && !faltaHumano) return texto;
@@ -235,7 +291,18 @@ function conTildes(texto) {
 /* WhatsApp no entiende Markdown: la negrita es *un* asterisco, no dos.
    Sin esta limpieza el cliente ve los asteriscos escritos en el mensaje. */
 function aFormatoWhatsApp(texto) {
-  return conTildes(texto)
+  /* Los enlaces no se tocan. Al empezar a mandar el enlace de la landing se
+     vio que la correccion de tildes convertia "/collections/coleccion-x" en
+     "/collections/colección-x", y ese enlace ya no abre. Se guardan aparte
+     mientras se arregla el resto y despues se devuelven tal cual. */
+  const enlaces = [];
+  const sinEnlaces = String(texto == null ? '' : texto).replace(/https?:\/\/[^\s<>"]+/g, u => {
+    /* un punto o una coma pegados al final son de la frase, no del enlace */
+    const cola = (/[.,;:!)]+$/.exec(u) || [''])[0];
+    enlaces.push(u.slice(0, u.length - cola.length));
+    return `\u0001${enlaces.length - 1}\u0001` + cola;
+  });
+  return conTildes(sinEnlaces)
     .replace(/\*\*\*(.+?)\*\*\*/gs, '*$1*')   /* ***x*** -> *x*   */
     .replace(/\*\*(.+?)\*\*/gs,     '*$1*')   /* **x**   -> *x*   */
     .replace(/^#{1,6}\s+/gm,        '')       /* quita encabezados */
@@ -245,7 +312,8 @@ function aFormatoWhatsApp(texto) {
        el modelo lo olvida, asi que aqui se garantiza. */
     .replace(/\s*[—–]\s*/g,         ', ')
     .replace(/,\s*,/g,              ',')      /* evita ", ," al reemplazar */
-    .replace(/\s+([,.;:!?])/g,      '$1');    /* evita " ," suelto         */
+    .replace(/\s+([,.;:!?])/g,      '$1')     /* evita " ," suelto         */
+    .replace(/\u0001(\d+)\u0001/g, (_, i) => enlaces[Number(i)] || '');
 }
 
 /* Horario. modo "siempre" = el bot contesta 24/7.
@@ -405,6 +473,7 @@ const HERRAMIENTA_CATALOGO = {
       talla:      { type: 'string', description: 'Solo si la dijo: S, M, L, XS, 38, unica' },
       color:      { type: 'string', description: 'El color, si lo dijo: blanco, negro, vinotinto. Pásalo siempre que lo diga: es lo único que hace que la búsqueda traiga piezas de ese color' },
       precio_max: { type: 'number', description: 'Presupuesto maximo en pesos, solo si lo dijo' },
+      pieza_puntual: { type: 'boolean', description: 'Ponlo en true cuando la persona busca UNA pieza concreta que ya vio (en un anuncio, en una foto, en la tienda) o la describe ("el rosado de bolas", "el top blanco con florecitas"). Ponlo en false cuando explora una categoría ("quiero ver vestidos", "velas", "algo para regalo"). Con true, si la pieza no se ubica con certeza no se envía ninguna' },
       del_anuncio: { type: 'boolean', description: 'Ponlo en true cuando la persona llegó por un anuncio y quiere ver lo de ese anuncio en general, sin pedir una pieza puntual: "qué queda", "muéstrame todo", "qué más hay". En que escribe "lo del anuncio"' },
       otras_marcas: { type: 'boolean', description: 'Ponlo en true SOLO si la persona llegó por el anuncio de una marca y pidió ver otras marcas, o aceptó que le muestres alternativas. Si no, no lo mandes' },
     },
@@ -514,6 +583,22 @@ const TEXTO_DIJO_QUE_NO =
   'para entenderlo (color, estilo u ocasión). Si ya se lo habías preguntado y volvió a decir que no, despídete con ' +
   'amabilidad y dile que aquí estás cuando quiera ver algo.';
 
+/**
+ * Lo que el modelo lee de cada mensaje. Una foto o una nota de voz llegan
+ * guardadas como "[imagen]" o "[nota de voz]": el modelo no las puede ver ni
+ * oir, y si no se le dice, contesta como si supiera que hay en ellas.
+ */
+function loQueLeeElModelo(m) {
+  const texto = String(m.texto || '').slice(0, 1500);
+  if (m.de !== 'cliente') return texto || '(sin texto)';
+  const pie = texto && !/^\[(imagen|video|documento|nota de voz)\]$/.test(texto) ? ` Escribió con ella: "${texto}"` : '';
+  if (m.tipo === 'image')    return '[La persona envió una foto. Tú no puedes ver fotos: no adivines qué muestra.' + pie + ']';
+  if (m.tipo === 'video')    return '[La persona envió un video. Tú no puedes verlo.' + pie + ']';
+  if (m.tipo === 'audio')    return '[La persona envió una nota de voz. Tú no puedes oírla.]';
+  if (m.tipo === 'document') return '[La persona envió un documento. Tú no puedes abrirlo.' + pie + ']';
+  return texto || '(sin texto)';
+}
+
 async function correrAsistente(cfg, historialCompleto, origen) {
   const seNego = dijoQueNo(historialCompleto.filter(m => m.tipo !== 'nota' && !esAvisoDeFallo(m)));
   const system = armarSystem(cfg, origen) + (seNego ? '\n' + TEXTO_DIJO_QUE_NO : '');
@@ -523,8 +608,10 @@ async function correrAsistente(cfg, historialCompleto, origen) {
   const historial = historialCompleto.filter(m => !esAvisoDeFallo(m));
   const messages = historial.slice(-MAX_TURNOS).map(m => ({
     role: m.de === 'cliente' ? 'user' : 'assistant',
-    content: String(m.texto || '').slice(0, 1500) || '(sin texto)',
+    content: loQueLeeElModelo(m),
   }));
+  /* Todavia no le ha contestado nada: este es el primer mensaje. */
+  const esPrimero = !historialCompleto.some(m => m.de === 'bot' && m.tipo !== 'nota');
   if (!messages.length || messages[messages.length - 1].role !== 'user') {
     return { texto: null, escalar: null, nombre: null, productos: [] };
   }
@@ -554,7 +641,11 @@ async function correrAsistente(cfg, historialCompleto, origen) {
               ? `${cfg.nombre_humano} le escribe ${proximaApertura(cfg.horario)}`
               : 'le responden en el horario de atención');
         out = `Listo, la conversación queda marcada para que la retome una persona. ` +
-              `Despídete con calma y dile que ${cuando}.`;
+              `Despídete con calma y dile que ${cuando}.` +
+              /* Que no quede en el aire: mientras llega la persona, algo util. */
+              (hayHumano(cfg.horario) ? '' : ' Como nadie del equipo está ahora, déjale algo útil mientras tanto' +
+                (origen && origen.landing ? `: el enlace de las piezas del anuncio (${origen.landing}) si no se lo has mandado ya,` : ':') +
+                ' o la dirección y el horario de la tienda para que pueda pasar.');
       } else if (b.name === 'guardar_contacto') {
         nombre = (b.input || {}).nombre || null;
         out = 'Nombre guardado.';
@@ -562,6 +653,10 @@ async function correrAsistente(cfg, historialCompleto, origen) {
         /* No se le ofrecio la herramienta, asi que no deberia llegar aqui.
            Si llega, no se busca: que no dependa de que el modelo obedezca. */
         out = 'La persona acaba de decir que no. No se busca ni se le envía nada en este mensaje.';
+      } else if (b.name === 'buscar_producto' && esPrimero && origen && origen.landing && (b.input || {}).del_anuncio === true) {
+        /* En el primer mensaje va el enlace de la landing, no dos piezas
+           sueltas: asi la persona ve todo y dice cual le gusto. */
+        out = 'En el primer mensaje no se mandan piezas sueltas. Saluda, comparte el enlace de las piezas del anuncio y pregúntale cuál le gustó.';
       } else if (b.name === 'buscar_producto') {
         const inp = b.input || {};
         /* Si el modelo no la paso pero el cliente si la dijo, se la ponemos. */
@@ -574,6 +669,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
             anuncio: origen && origen.tipo ? origen : null,
             fueraDelAnuncio: inp.otras_marcas === true,
             soloDelAnuncio: inp.del_anuncio === true,
+            piezaPuntual: inp.pieza_puntual === true,
             /* Lo que ya vio en esta conversacion no se le manda otra vez. */
             yaMostradas,
           });
@@ -585,6 +681,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
             (inp.precio_max ? ` hasta ${inp.precio_max}` : '') +
             (r.marca ? ` solo ${r.marca}` : '') +
             (r.coleccion ? ` solo la landing ${r.coleccion}` : '') +
+            (inp.pieza_puntual === true ? ' (pieza puntual)' : '') +
             (inp.otras_marcas === true ? ' (pidio otras marcas)' : '') +
             ` -> ${r.items.length} resultado(s)`);
           /* Solo se envian fotos de la ultima busqueda que trajo algo: si el
@@ -913,8 +1010,26 @@ async function anuncioDelChat(companyId, chat) {
     url: enlaceDeMeta(ficha.url), miniatura: imagenDeMeta(ficha.miniatura),
     muestra: ficha.muestra || null,
     /* La landing del anuncio en la tienda: el nombre de la coleccion. */
-    coleccion: ficha.coleccion || null,
+    coleccion: (chat.origen_anuncio && (await landingsDe(companyId))[chat.origen_anuncio]) || ficha.coleccion || null,
   };
+}
+
+/**
+ * Las landings, por anuncio: { id del anuncio: nombre de la coleccion }.
+ *
+ * Viven en la configuracion de la empresa (catalogo.landings) y no en una
+ * columna propia. La primera version pedia correr un guion en la base de
+ * datos; ese paso no se corrio y durante dos dias ningun anuncio tuvo
+ * landing sin que nadie lo notara. Asi se guardan desde la bandeja y ya.
+ */
+async function landingsDe(companyId) {
+  const cfg = await leerConfig(companyId);
+  const crudo = (cfg.catalogo && cfg.catalogo.landings) || {};
+  const limpio = {};
+  for (const [id, manejo] of Object.entries(crudo)) {
+    if (/^\d{5,30}$/.test(id) && /^[a-z0-9][a-z0-9-]{0,99}$/.test(String(manejo || ''))) limpio[id] = manejo;
+  }
+  return limpio;
 }
 
 /* El origen solo llega con el primer mensaje. Del segundo en adelante el
@@ -1292,9 +1407,10 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
      el aviso legal no se diera nunca. */
   const esPrimero = !historial.some(m => m.de === 'bot' && m.tipo !== 'nota');
 
-  let salida;
+  let salida, origenAsis = null;
   try {
-    salida = await correrAsistente(cfg, historial, await conLaLanding(cfg, await origenParaElAsistente(chat.company_id, chat, origen)));
+    origenAsis = await conLaLanding(cfg, await origenParaElAsistente(chat.company_id, chat, origen));
+    salida = await correrAsistente(cfg, historial, origenAsis);
   } catch (e) {
     console.error('[wa asistente]', e.message);
     const causa = await anotarFallo(cfg, chat, e.message);
@@ -1312,7 +1428,11 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
              motivo: 'una persona tomo el chat mientras el asistente pensaba, la respuesta se descarto' };
   }
 
-  const texto = aFormatoWhatsApp(conAvisoLegal(esPrimero, salida.texto, cfg));
+  /* El primer mensaje: saludo, y el enlace de la landing si el anuncio tiene. */
+  const loUltimo = [...historial].reverse().find(m => m.de === 'cliente' && m.tipo !== 'nota');
+  const loQueEscribio = loUltimo ? loUltimo.texto : '';
+  const armado = conEnlaceDeLanding(esPrimero, conSaludo(esPrimero, salida.texto, cfg, loQueEscribio), origenAsis, loQueEscribio);
+  const texto = aFormatoWhatsApp(conAvisoLegal(esPrimero, armado, cfg));
   const env = await enviarWhatsApp(chat.telefono, texto);
   if (!env.ok) {
     const causa = await anotarFallo(cfg, chat, 'envío: ' + env.error);
@@ -1867,15 +1987,19 @@ router.put('/anuncios/:id', async (req, res) => {
   if (b.tienda  !== undefined) datos.tienda  = texto(b.tienda, 40)   || null;
   /* La landing: el equipo pega el enlace de la coleccion y se guarda solo su
      nombre. Tiene que ser de la tienda de esta empresa. Vacio la quita. */
+  let landing;   /* undefined = no la tocaron; null = quitarla */
   if (b.coleccion !== undefined) {
     const pegado = texto(b.coleccion, 400);
-    if (!pegado) datos.coleccion = null;
-    else {
-      const cfg = await leerConfig(req.companyId);
-      const manejo = cfg.catalogo ? catalogo.manejoDeColeccion(pegado, cfg.catalogo.shopify) : null;
-      if (!manejo) return res.status(400).json({ error: 'Ese enlace no es de una colección de la tienda. Copia el enlace completo de la landing.' });
-      datos.coleccion = manejo;
-    }
+    const cfg = await leerConfig(req.companyId);
+    if (!cfg.catalogo || !cfg.catalogo.shopify) return res.status(400).json({ error: 'Esta empresa no tiene tienda configurada.' });
+    landing = pegado ? catalogo.manejoDeColeccion(pegado, cfg.catalogo.shopify) : null;
+    if (pegado && !landing) return res.status(400).json({ error: 'Ese enlace no es de una colección de la tienda. Copia el enlace completo de la landing.' });
+    const landings = { ...(cfg.catalogo.landings || {}) };
+    if (landing) landings[id] = landing; else delete landings[id];
+    const g = await supabase.from('wa_config')
+      .update({ catalogo: { ...cfg.catalogo, landings }, updated_at: new Date().toISOString() })
+      .eq('company_id', req.companyId);
+    if (g.error) return res.status(500).json({ error: 'No se pudo guardar la landing.' });
   }
 
   const { data: ya, error } = await supabase.from('wa_anuncios').select('anuncio_id')
@@ -1884,15 +2008,9 @@ router.put('/anuncios/:id', async (req, res) => {
   const r = ya
     ? await supabase.from('wa_anuncios').update(datos).eq('company_id', req.companyId).eq('anuncio_id', id)
     : await supabase.from('wa_anuncios').insert({ company_id: req.companyId, anuncio_id: id, tipo: 'ad', ...datos });
-  if (r.error) {
-    /* Si falta la columna de la landing, se dice eso y no un error cualquiera. */
-    if (datos.coleccion !== undefined && /coleccion/i.test(r.error.message || '')) {
-      return res.status(503).json({ error: 'Todavía no se puede guardar la landing: falta preparar la base de datos. Avísale a Collab.' });
-    }
-    return res.status(500).json({ error: 'No se pudo guardar.' });
-  }
+  if (r.error) return res.status(500).json({ error: 'No se pudo guardar.' });
   anunciosCache.ts = 0;
-  res.json({ ok: true, coleccion: datos.coleccion, landing: datos.coleccion ? await enlaceDeLanding(req.companyId, datos.coleccion) : null });
+  res.json({ ok: true, coleccion: landing, landing: landing ? await enlaceDeLanding(req.companyId, landing) : null });
 });
 
 /* ------------------------------------------------------------------ */
@@ -2279,5 +2397,5 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          olvidarAnuncios: () => { anunciosCache.ts = 0; },
                          conTildes, tallaDelMensaje,
                          seguimientoQueToca, barrerSeguimientos, SEGUIMIENTOS, seguimientoActivo,
-                         esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas, conLaLanding,
+                         esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas, conLaLanding, conSaludo, conEnlaceDeLanding, loQueLeeElModelo,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario };

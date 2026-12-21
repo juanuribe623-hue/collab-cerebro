@@ -445,6 +445,24 @@ ok(fotosQueVienenAlCaso('a b c d', [item('TOP', 'A'), item('X', 'B')], []).lengt
   const sinLanding = await buscarEnTienda(cfg, { texto: 'conjunto', anuncio: anuncioG2 });
   ok(sinLanding.items.length === 2 && !sinLanding.coleccion, 'un anuncio sin landing sigue como antes');
 
+  /* 21 de diciembre de 2026: "el rosado de bolas" y "el top blanco con
+     florecitas". Una pieza puntual que no se ubica con certeza no se adivina. */
+  console.log('\n21 de diciembre: una pieza puntual no se adivina');
+  const puntual = await buscarEnTienda(cfg, { texto: 'set', piezaPuntual: true });
+  ok(puntual.items.length === 0 && puntual.dudosa === true && /No pude ubicar con certeza/.test(puntual.texto) && /pídele UNA vez el nombre de la pieza o un pantallazo/.test(puntual.texto),
+     'en toda la tienda, pedir "ese set" como pieza puntual no trae dos sets cualquiera');
+  const explorando = await buscarEnTienda(cfg, { texto: 'set' });
+  ok(explorando.items.length === 2, 'quien explora una categoria sigue viendo opciones');
+  const nombrada2 = await buscarEnTienda(cfg, { texto: 'chal heliconia', piezaPuntual: true });
+  ok(tit2(nombrada2) === 'CHAL DE LANA HELICONIA', 'si dice el nombre propio de la pieza, esa es');
+  const enLanding = await buscarEnTienda(cfg, { texto: 'el bolso negro', anuncio: anuncioL, piezaPuntual: true });
+  ok(tit2(enLanding) === 'BOLSO FLECOS NEGRO', 'dentro de la landing, que tiene pocas piezas, basta el tipo y el color para ubicarla');
+  const fueraLanding = await buscarEnTienda(cfg, { texto: 'vestido rosado de bolas', anuncio: anuncioL, piezaPuntual: true });
+  ok(fueraLanding.items.length === 0 && /Mándale el enlace de las piezas del anuncio y pregúntale si es alguna de esas/.test(fueraLanding.texto) && /pasa la conversación/.test(fueraLanding.texto),
+     'si la pieza que describe no esta en la landing, no se manda ninguna: se manda el enlace y, si no, una persona');
+  const enMarca = await buscarEnTienda(cfg, { texto: 'el de bolas', anuncio: anuncioMC, piezaPuntual: true });
+  ok(enMarca.items.length === 0 && enMarca.dudosa === true, 'en una campaña de marca tampoco se rellena con la coleccion cuando piden una pieza puntual que no aparece');
+
   /* La tienda no responde y no hay copia: no se sabe cuales son las piezas. */
   olvidarColecciones();
   const fetchAntes = global.fetch;
