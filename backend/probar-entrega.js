@@ -138,6 +138,9 @@ global.fetch = async (url, opts) => {
 const wa = require('./routes/whatsapp');
 const media = require('./routes/_media');
 const T = wa._test;
+/* El guion viaja en bloques (para el cache de Claude). Para las pruebas se lee
+   como lo lee el modelo: todos los bloques pegados. */
+const sysDe = cuerpo => T.textoDelSystem(cuerpo.system);
 
 let fallos = 0;
 const ok = (c, msg) => { if (!c) { console.log('  FALLA  ' + msg); fallos++; } else console.log('  ok     ' + msg); };
@@ -396,11 +399,11 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
      'al llegar alguien por el anuncio, la ficha guarda el enlace y la imagen');
   ok(ficha.nombre === 'Lo que llegó esta semana (G2)' && /Mawina/.test(ficha.muestra) && /acaba de entrar/.test(ficha.cuerpo),
      'sin pisar el nombre ni lo que el equipo escribio que muestra');
-  ok(/Calle 79/.test(MODELO[0].system) && /vestido verde de Mawina/.test(MODELO[0].system), 'el asistente sabe de que tienda es y que piezas muestra');
+  ok(/Calle 79/.test(sysDe(MODELO[0])) && /vestido verde de Mawina/.test(sysDe(MODELO[0])), 'el asistente sabe de que tienda es y que piezas muestra');
   await atender(entrante('¿Está disponible?'));
-  ok(/DE DÓNDE VIENE/.test(MODELO[1].system) && /vestido verde de Mawina/.test(MODELO[1].system),
+  ok(/DE DÓNDE VIENE/.test(sysDe(MODELO[1])) && /vestido verde de Mawina/.test(sysDe(MODELO[1])),
      'y lo sigue sabiendo en el segundo mensaje, que es cuando preguntan "¿esta disponible?"');
-  ok(/cuál de esas piezas/.test(MODELO[1].system), 'con la instruccion de preguntar cual de esas piezas, en vez de adivinar');
+  ok(/cuál de esas piezas/.test(sysDe(MODELO[1])), 'con la instruccion de preguntar cual de esas piezas, en vez de adivinar');
   const vista = await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0]);
   ok(vista.nombre === 'Lo que llegó esta semana (G2)' && vista.tienda === 'Calle 79' && vista.url === 'https://fb.me/abc123' && /Mawina/.test(vista.muestra) && /acaba de entrar/.test(vista.cuerpo),
      'la bandeja recibe nombre, tienda, texto, enlace y piezas');
@@ -408,13 +411,13 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   limpiar();
   await atender(delAnuncio('Hola', { source_url: 'https://evil.com/phish', thumbnail_url: 'https://evil.com/x.jpg' }));
   ok(BASE.wa_anuncios.length === 1 && !BASE.wa_anuncios[0].url && !BASE.wa_anuncios[0].miniatura, 'un anuncio nuevo crea su ficha sola, y un enlace ajeno no se guarda');
-  ok(/pantallazo/.test(MODELO[0].system), 'sin piezas escritas, el asistente pide que le digan cual o un pantallazo');
+  ok(/pantallazo/.test(sysDe(MODELO[0])), 'sin piezas escritas, el asistente pide que le digan cual o un pantallazo');
 
   limpiar(); sinTablaAnuncios = true;
   await atender(delAnuncio('Hola'));
   await atender(entrante('¿Está disponible?'));
   ok(ENVIOS.length === 2, 'sin la tabla nueva todo sigue funcionando');
-  ok(/DE DÓNDE VIENE/.test(MODELO[1].system) && /acaba de entrar/.test(MODELO[1].system), 'y el asistente igual recuerda el anuncio en el segundo mensaje');
+  ok(/DE DÓNDE VIENE/.test(sysDe(MODELO[1])) && /acaba de entrar/.test(sysDe(MODELO[1])), 'y el asistente igual recuerda el anuncio en el segundo mensaje');
   const sinFicha = await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0]);
   ok(sinFicha && sinFicha.id === G2 && /acaba de entrar/.test(sinFicha.cuerpo) && !sinFicha.nombre, 'y la bandeja muestra el texto del anuncio aunque no tenga ficha');
 
@@ -422,11 +425,11 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   await atender(delAnuncio('Hola'));
   BASE.wa_chats[0].origen_en = new Date(Date.now() - 9 * 24 * 3600000).toISOString();
   await atender(entrante('Hola otra vez'));
-  ok(!/DE DÓNDE VIENE/.test(MODELO[1].system), 'pasada una semana ya no se le habla del anuncio');
+  ok(!/DE DÓNDE VIENE/.test(sysDe(MODELO[1])), 'pasada una semana ya no se le habla del anuncio');
 
   limpiar();
   await atender(entrante('Hola'));
-  ok(!/DE DÓNDE VIENE/.test(MODELO[0].system) && (await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0])) === null, 'quien no llego por un anuncio no tiene nada de esto');
+  ok(!/DE DÓNDE VIENE/.test(sysDe(MODELO[0])) && (await T.anuncioDelChat(EMPRESA, BASE.wa_chats[0])) === null, 'quien no llego por un anuncio no tiene nada de esto');
 
   /* ---------------------------------------------------------------- */
   /* Primera revision de conversaciones de Casa Precis, 16 dic 2026.    */
@@ -513,7 +516,7 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
 
   conCatalogo();
   await atender(deManuela('Hola'));
-  const sys = MODELO[0].system;
+  const sys = sysDe(MODELO[0]);
   ok(/TU PRIMER MENSAJE ES CORTO/.test(sys) && /Nunca la copies ni la enumeres completa/.test(sys), 'caso 06: se le pide un saludo corto y no enumerar las piezas del anuncio');
   ok(/crúzalo primero con las piezas del anuncio/.test(sys), 'caso 01: lo que el cliente describe mal se cruza con las piezas del anuncio');
   ok(/No le ofrezcas piezas de otras marcas/.test(sys), 'caso 09: la conversacion se queda en la marca anunciada');
@@ -555,15 +558,15 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   await atender(entrante('No gracias'));
   ok(fotos().length === 0 && ENVIOS.length === 1, 'cuando dice "No gracias" le llega un solo mensaje y ninguna foto');
   ok(MODELO.every(m => !m.tools.some(h => h.name === 'buscar_producto')), 'en ese turno el asistente no tiene con que buscar');
-  ok(/acaba de decirte que no/.test(MODELO[0].system) && /no repitas ni vuelvas a ofrecer las que ya vio/.test(MODELO[0].system),
+  ok(/acaba de decirte que no/.test(sysDe(MODELO[0])) && /no repitas ni vuelvas a ofrecer las que ya vio/.test(sysDe(MODELO[0])),
      'y se le pide no insistir ni repetir lo que ya mostro');
-  ok(!/—|–/.test(MODELO[0].system.slice(MODELO[0].system.indexOf('EN ESTE MENSAJE'))), 'esa instruccion tampoco lleva guion largo');
+  ok(!/—|–/.test(sysDe(MODELO[0]).slice(sysDe(MODELO[0]).indexOf('EN ESTE MENSAJE'))), 'esa instruccion tampoco lleva guion largo');
 
   ENVIOS.length = MODELO.length = 0;
   await atender(entrante('Bueno, muéstrame más aretes'));
   const segundas = fotos().map(f => f.split('\n')[0]);
   ok(segundas.length === 1 && !primeras.includes(segundas[0]), 'si despues pide mas, le llega lo que no habia visto y no las mismas dos');
-  ok(MODELO[0].tools.some(h => h.name === 'buscar_producto') && !/acaba de decirte que no/.test(MODELO[0].system), 'y el asistente vuelve a poder buscar');
+  ok(MODELO[0].tools.some(h => h.name === 'buscar_producto') && !/acaba de decirte que no/.test(sysDe(MODELO[0])), 'y el asistente vuelve a poder buscar');
   const aviso = JSON.stringify(MODELO[1].messages[MODELO[1].messages.length - 1].content);
   ok(/Ya le habías mostrado antes/.test(aviso), 'al asistente se le recuerda que piezas ya vio la persona');
 
@@ -600,7 +603,7 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   ok(fotos().length === 0 && /En el primer mensaje no se mandan piezas sueltas/.test(resultadoBusqueda()),
      'en ese primer mensaje no salen piezas sueltas: va el enlace');
   ok((primero.match(/inteligencia artificial/g) || []).length === 1 && (primero.match(/Gabi/g) || []).length === 1, 'el aviso legal no queda repetido');
-  const sysL = MODELO[0].system;
+  const sysL = sysDe(MODELO[0]);
   ok(/EN TU PRIMER MENSAJE: saluda diciendo quién eres, comparte ese enlace/.test(sysL) && /SI NO ESTÁS SEGURA, NO ADIVINES/.test(sysL),
      'al asistente se le pide saludar, mandar la landing y no adivinar');
 
@@ -672,12 +675,12 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
 
   conLanding(); BASE.wa_config[0].catalogo.landings = {}; modelo.busca = { que: 'anillo' }; modelo.texto = 'Mira este.';
   await atender(deG2('¿Tienen anillos?'));
-  ok(fotos().length === 1 && /ANILLO FLOR/.test(fotos()[0]) && !/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system) && !ENVIOS[0].text.body.includes('/collections/'),
+  ok(fotos().length === 1 && /ANILLO FLOR/.test(fotos()[0]) && !/LAS PIEZAS DE ESE ANUNCIO/.test(sysDe(MODELO[0])) && !ENVIOS[0].text.body.includes('/collections/'),
      'un anuncio sin landing sigue buscando en toda la tienda, como antes, y no manda ningun enlace');
 
   conLanding(); BASE.wa_config[0].catalogo.landings = { [G2]: '../../admin', 'no-es-un-id': 'landing-de-prueba' }; modelo.busca = { que: 'anillo' };
   await atender(deG2('¿Tienen anillos?'));
-  ok(!/LAS PIEZAS DE ESE ANUNCIO/.test(MODELO[0].system) && !/admin/.test(MODELO[0].system), 'un valor raro en la landing se ignora y no llega al asistente');
+  ok(!/LAS PIEZAS DE ESE ANUNCIO/.test(sysDe(MODELO[0])) && !/admin/.test(sysDe(MODELO[0])), 'un valor raro en la landing se ignora y no llega al asistente');
 
   /* ---------------------------------------------------------------- */
   console.log('\nSeguimiento a quien dejo de responder (viene apagado)');

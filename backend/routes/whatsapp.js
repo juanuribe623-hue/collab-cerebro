@@ -150,7 +150,12 @@ function textoDeHorario(cfg, ahora = new Date()) {
     ` a que la persona se quede esperando.`;
 }
 
-function armarSystem(cfg, origen, ahora = new Date()) {
+/* Las piezas del guion, en el orden en que el modelo las lee. Las dos primeras
+   (el guion guardado y los nombres) son iguales para todas las conversaciones
+   de una empresa. De ahi en adelante cambian con la hora y con el anuncio. */
+const PARTES_FIJAS = 2;
+
+function partesDelSystem(cfg, origen, ahora = new Date()) {
   const partes = [cfg.system_prompt || PROMPT_BASE];
   partes.push(`\nTe llamas ${cfg.nombre_bot}. La persona del equipo que retoma se llama ${cfg.nombre_humano}.`);
 
@@ -185,8 +190,50 @@ function armarSystem(cfg, origen, ahora = new Date()) {
   if (cfg.base_conocimiento) {
     partes.push(`\nBASE DE CONOCIMIENTO (respuestas aprobadas por el cliente, úsalas como fuente de verdad):\n${cfg.base_conocimiento}`);
   }
-  return partes.join('\n');
+  return partes;
 }
+
+function armarSystem(cfg, origen, ahora = new Date()) {
+  return partesDelSystem(cfg, origen, ahora).join('\n');
+}
+
+/**
+ * El mismo guion, partido en dos bloques para que Claude lo guarde en cache.
+ *
+ * El 21 de diciembre de 2026 se midio por que este asistente era lo que mas
+ * gastaba de la API: el guion y la base de conocimiento de Casa Precis son
+ * unos 31.000 caracteres y se mandaban completos, a precio pleno, en cada
+ * llamada (y un mensaje con busqueda son dos o tres llamadas). El 94% de la
+ * cuenta era volver a leer ese mismo texto.
+ *
+ * Con cache, lo que ya se leyo hace poco se cobra a la decima parte. El texto
+ * que lee el modelo NO cambia: los dos bloques pegados son, letra por letra,
+ * lo que devuelve armarSystem. Solo se marca donde se puede guardar:
+ *
+ *   bloque 1  guion + nombres. Igual para todos los chats de la empresa, asi
+ *             que casi siempre esta en cache. Se guarda una hora.
+ *   bloque 2  horario, reglas, anuncio y base de conocimiento. Cambia con la
+ *             hora y con el anuncio, pero dentro de una conversacion (y entre
+ *             las llamadas de un mismo mensaje) es el mismo. Se guarda cinco
+ *             minutos.
+ *
+ * Se apaga con WHATSAPP_CACHE_PROMPT=0, sin desplegar.
+ */
+const cacheDelPrompt = () => process.env.WHATSAPP_CACHE_PROMPT !== '0';
+
+function systemEnBloques(cfg, origen, extra = '', ahora = new Date()) {
+  const partes = partesDelSystem(cfg, origen, ahora);
+  const fijo = partes.slice(0, PARTES_FIJAS).join('\n');
+  const resto = '\n' + partes.slice(PARTES_FIJAS).join('\n') + extra;
+  if (!cacheDelPrompt()) return fijo + resto;
+  return [
+    { type: 'text', text: fijo,  cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: resto, cache_control: { type: 'ephemeral' } },
+  ];
+}
+
+const textoDelSystem = system =>
+  Array.isArray(system) ? system.map(b => b.text).join('') : String(system || '');
 
 /* Salvavidas legal: si el modelo olvida el aviso en el primer mensaje, se agrega.
    No dependemos de que el modelo se acuerde, porque es una obligacion legal. */
@@ -489,10 +536,74 @@ const herramientasDe = cfg =>
     ? [...HERRAMIENTAS, HERRAMIENTA_CATALOGO]
     : HERRAMIENTAS;
 
-async function llamarClaude(system, messages, herramientas = HERRAMIENTAS) {
+const MODELO_CLAUDE = 'claude-sonnet-4-6';
+
+/* Dolares por millon de tokens, de la pagina de precios de Anthropic el 21 de
+   diciembre de 2026. Solo sirve para el estimado de /uso: la cuenta real es la
+   de la consola de Anthropic. Si se cambia de modelo, se cambia esta tabla. */
+const PRECIOS = {
+  'claude-sonnet-4-6': { entrada: 3, cache_5m: 3.75, cache_1h: 6, cache_leida: 0.30, salida: 15 },
+};
+
+/* Consumo por empresa y por dia (hora de Bogota), desde que arranco el
+   servidor. Vive en memoria: se reinicia con cada despliegue. Alcanza para ver
+   si el cache esta funcionando sin tener que entrar a los logs. */
+const USO = { desde: new Date().toISOString(), empresas: new Map() };
+const DIAS_DE_USO = 14;
+
+function anotarUso(empresa, usage, ahora = new Date()) {
+  if (!usage) return;
+  const dia = new Date(ahora.getTime() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+  const llave = empresa || 'sin_empresa';
+  if (!USO.empresas.has(llave)) USO.empresas.set(llave, {});
+  const dias = USO.empresas.get(llave);
+  const d = dias[dia] || (dias[dia] = { llamadas: 0, entrada: 0, cache_5m: 0, cache_1h: 0, cache_leida: 0, salida: 0 });
+  const n = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const escrita = usage.cache_creation || {};
+  const e1h = n(escrita.ephemeral_1h_input_tokens);
+  /* Si la respuesta no trae el desglose, todo lo escrito se cuenta de 5 minutos. */
+  const e5m = escrita.ephemeral_5m_input_tokens !== undefined
+    ? n(escrita.ephemeral_5m_input_tokens)
+    : Math.max(0, n(usage.cache_creation_input_tokens) - e1h);
+  d.llamadas += 1;
+  d.entrada += n(usage.input_tokens);
+  d.cache_5m += e5m;
+  d.cache_1h += e1h;
+  d.cache_leida += n(usage.cache_read_input_tokens);
+  d.salida += n(usage.output_tokens);
+  const viejos = Object.keys(dias).sort().slice(0, -DIAS_DE_USO);
+  for (const k of viejos) delete dias[k];
+  console.log(`[wa uso] entrada=${n(usage.input_tokens)} cache_escrita=${e5m + e1h} cache_leida=${n(usage.cache_read_input_tokens)} salida=${n(usage.output_tokens)}`);
+}
+
+/* Lo que costo, y lo que habria costado lo mismo sin cache. */
+function resumenDeUso(empresa) {
+  const p = PRECIOS[MODELO_CLAUDE];
+  const dias = USO.empresas.get(empresa || 'sin_empresa') || {};
+  const usd = x => Math.round(x * 10000) / 10000;
+  return {
+    desde: USO.desde,
+    modelo: MODELO_CLAUDE,
+    cache_activa: cacheDelPrompt(),
+    nota: 'Estimado con precios de lista. Se reinicia con cada despliegue. La cuenta real es la de la consola de Anthropic.',
+    dias: Object.keys(dias).sort().map(dia => {
+      const d = dias[dia];
+      const leido = d.entrada + d.cache_5m + d.cache_1h + d.cache_leida;
+      const fila = { dia, ...d, parte_leida_de_cache: leido ? Math.round(100 * d.cache_leida / leido) + '%' : null };
+      if (p) {
+        fila.costo_usd = usd((d.entrada * p.entrada + d.cache_5m * p.cache_5m + d.cache_1h * p.cache_1h +
+                              d.cache_leida * p.cache_leida + d.salida * p.salida) / 1e6);
+        fila.sin_cache_usd = usd((leido * p.entrada + d.salida * p.salida) / 1e6);
+      }
+      return fila;
+    }),
+  };
+}
+
+async function llamarClaude(system, messages, herramientas = HERRAMIENTAS, empresa = null) {
   const key = process.env.CLAUDE_API_KEY;
   if (!key) throw new Error('CLAUDE_API_KEY no configurada');
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
+  const pedir = sys => fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -500,15 +611,30 @@ async function llamarClaude(system, messages, herramientas = HERRAMIENTAS) {
       'anthropic-version': '2023-06-01',
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-4-6',
+      model: MODELO_CLAUDE,
       max_tokens: 700,
-      system,
+      system: sys,
       tools: herramientas,
       messages,
     }),
   });
-  if (!r.ok) throw new Error(`Claude ${r.status}: ${(await r.text()).slice(0, 300)}`);
-  return r.json();
+  let r = await pedir(system);
+  if (!r.ok) {
+    const cuerpo = (await r.text()).slice(0, 300);
+    /* El cache es para ahorrar, nunca a cambio de dejar a alguien sin
+       respuesta. Si la API rechaza la marca de cache, se manda el mismo guion
+       como texto corrido, que es como se mando siempre. */
+    if (r.status === 400 && Array.isArray(system) && /cache_control|ttl/i.test(cuerpo)) {
+      console.error('[wa cache] la API rechazo la marca de cache, se manda sin ella:', cuerpo);
+      r = await pedir(textoDelSystem(system));
+      if (!r.ok) throw new Error(`Claude ${r.status}: ${(await r.text()).slice(0, 300)}`);
+    } else {
+      throw new Error(`Claude ${r.status}: ${cuerpo}`);
+    }
+  }
+  const resp = await r.json();
+  anotarUso(empresa, resp && resp.usage);
+  return resp;
 }
 
 /**
@@ -601,7 +727,7 @@ function loQueLeeElModelo(m) {
 
 async function correrAsistente(cfg, historialCompleto, origen) {
   const seNego = dijoQueNo(historialCompleto.filter(m => m.tipo !== 'nota' && !esAvisoDeFallo(m)));
-  const system = armarSystem(cfg, origen) + (seNego ? '\n' + TEXTO_DIJO_QUE_NO : '');
+  const system = systemEnBloques(cfg, origen, seNego ? '\n' + TEXTO_DIJO_QUE_NO : '');
   /* El aviso de "no pudo responder" es para quien mira la bandeja. Si entrara
      al historial quedaria como ultimo turno del asistente y el reintento
      creeria que ya no hay nada que contestar. */
@@ -624,7 +750,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
   const tallaDicha = tallaDelMensaje(ultimoCliente && ultimoCliente.texto);
   let escalar = null, nombre = null, productos = [];
   const vistos = [];   /* todo lo que salio en las busquedas de este turno */
-  let resp = await llamarClaude(system, messages, herramientas);
+  let resp = await llamarClaude(system, messages, herramientas, cfg.company_id);
 
   for (let i = 0; i < 3 && resp.stop_reason === 'tool_use'; i++) {
     const results = [];
@@ -701,7 +827,7 @@ async function correrAsistente(cfg, historialCompleto, origen) {
     }
     messages.push({ role: 'assistant', content: resp.content });
     messages.push({ role: 'user', content: results });
-    resp = await llamarClaude(system, messages, herramientas);
+    resp = await llamarClaude(system, messages, herramientas, cfg.company_id);
   }
 
   const texto = (resp.content || [])
@@ -1865,6 +1991,10 @@ router.get('/estado', async (req, res) => {
   });
 });
 
+/* Cuanto ha consumido el asistente de esta empresa desde el ultimo despliegue,
+   y cuanto de eso salio de cache. Solo numeros: ningun texto de conversacion. */
+router.get('/uso', (req, res) => res.json(resumenDeUso(req.companyId)));
+
 router.get('/chats', async (req, res) => {
   const { data: chats, error } = await supabase
     .from('wa_chats').select('*')
@@ -2416,4 +2546,5 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          conTildes, tallaDelMensaje,
                          seguimientoQueToca, barrerSeguimientos, SEGUIMIENTOS, seguimientoActivo,
                          esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas, conLaLanding, conSaludo, conEnlaceDeLanding, loQueLeeElModelo,
-                         hayHumano, proximaApertura, ventanasDe, textoDeHorario };
+                         hayHumano, proximaApertura, ventanasDe, textoDeHorario,
+                         systemEnBloques, textoDelSystem, anotarUso, resumenDeUso, llamarClaude, USO };
