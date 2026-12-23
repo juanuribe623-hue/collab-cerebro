@@ -1603,6 +1603,16 @@ async function responderUnaVez(cfg, chat, origen, turno, { sinDescartar, releer,
   return { chat_id: chat.id, respuesta: texto, escalado: Boolean(salida.escalar), leidoHasta: leido };
 }
 
+/* ¿Lo ultimo que le escribimos, antes de lo que acaba de mandar, fue un
+   mensaje aprobado? Si la base todavia no tiene la columna "plantilla" esto
+   da que no, y la conversacion sigue su camino de siempre. */
+async function respondeAUnAprobado(chatId) {
+  const { data } = await supabase.from('wa_mensajes').select('*')
+    .eq('chat_id', chatId).order('ts', { ascending: false }).limit(12);
+  const nuestro = (data || []).find(m => m.de !== 'cliente' && m.tipo !== 'nota');
+  return Boolean(nuestro && nuestro.plantilla);
+}
+
 async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, origen, userId, alGuardar) {
   const cfg  = await leerConfig(companyId);
   /* Una sola linea que responde las tres preguntas de siempre cuando el bot
@@ -1634,6 +1644,20 @@ async function procesarEntrante(companyId, telefono, contenido, nombreSugerido, 
   /* El mensaje ya quedo guardado. Quien llama puede seguir con el siguiente
      sin esperar a que el asistente conteste (ver el webhook). */
   if (typeof alGuardar === 'function') alGuardar();
+
+  /* Quien contesta que no a un mensaje que le mandamos nosotros no esta
+     conversando: esta pidiendo que no le escriban. Se anota, se le confirma
+     una vez con un texto fijo y no se le pregunta nada. */
+  if (contenido && contenido.tipo === 'text' && pideBaja(contenido.texto) && await respondeAUnAprobado(chat.id)) {
+    await agregarMensaje(chat, 'bot', { tipo: 'nota', texto: NOTA_BAJA });
+    let confirmado = false;
+    if (cfg.activo && !chat.tomado) {
+      const env = await enviarWhatsApp(chat.telefono, TEXTO_BAJA);
+      if (env.ok) { await agregarMensaje(chat, 'humano', { texto: TEXTO_BAJA, wamid: env.wamid }); confirmado = true; }
+    }
+    await supabase.from('wa_chats').update({ no_leido: !confirmado }).eq('id', chat.id);
+    return { chat_id: chat.id, respuesta: confirmado ? TEXTO_BAJA : null, motivo: 'pidio no recibir mas mensajes' };
+  }
 
   const callar = razonParaCallar(cfg, chat);
   if (callar) return { chat_id: chat.id, respuesta: null, motivo: callar };
@@ -2235,7 +2259,8 @@ async function enviarPlantilla(telefono, ap, nombre) {
   }
   console.error(`[wa aprobado] "${ap.plantilla}" fallo:`, r && r.status, cuerpo.slice(0, 400));
   const cod = (cuerpo.match(/"code":\s*(\d+)/) || [])[1];
-  return { ok: false, error: `WhatsApp no dejó enviar el mensaje${cod ? ' (código ' + cod + ')' : ''}. Intenta de nuevo en un rato.` };
+  return { ok: false, codigo: cod ? Number(cod) : null,
+           error: `WhatsApp no dejó enviar el mensaje${cod ? ' (código ' + cod + ')' : ''}. Intenta de nuevo en un rato.` };
 }
 
 router.post('/chats/:id/iniciar', async (req, res) => {
@@ -2269,6 +2294,196 @@ router.post('/chats/:id/iniciar', async (req, res) => {
     .eq('id', chat.id);
   olvidarFallo(chat.id);
   res.json({ ok: true, simulado: Boolean(env.simulado) });
+});
+
+/* ------------------------------------------------------------------ */
+/* Reactivacion: el mensaje aprobado a una lista de clientes           */
+/* ------------------------------------------------------------------ */
+
+/* Escribirle primero a alguien que no nos ha escrito es lo mas delicado que
+   hace esta linea: cuesta plata por mensaje, y si la gente lo reporta Meta le
+   baja la calidad al numero y con eso se cae tambien la atencion de todos los
+   dias. Por eso todo aqui viene con el freno puesto:
+
+   - Sin "enviar: true" no sale nada: la llamada solo dice que pasaria.
+   - Tandas de maximo 100.
+   - Solo en el horario en que la ley deja mandar mensajes comerciales:
+     lunes a viernes de 7 a 7, sabados de 8 a 3, nunca domingos ni festivos.
+   - No se le escribe a quien pidio que no, a quien ya se le mando un mensaje
+     aprobado en los ultimos 30 dias, a quien esta hablando con nosotros en
+     este momento, ni a quien atiende una persona del equipo.
+   - Si Meta rechaza por algo que le va a pasar a toda la tanda (no hay medio
+     de pago, el mensaje no esta aprobado, se alcanzo el limite), se para ahi. */
+const TANDA_MAX = 100;
+const PAUSA_ENTRE_ENVIOS_MS = () => { const n = Number(process.env.WHATSAPP_PAUSA_TANDA_MS); return Number.isFinite(n) && n >= 0 ? n : 250; };
+const DIAS_ENTRE_APROBADOS = 30;
+/* Tope de mensajes aprobados por dia para toda la empresa, sumando las tandas.
+   Es el freno contra un error que repita la llamada: sin el, cien por tanda no
+   limita nada. */
+const TOPE_DIARIO = () => { const n = Number(process.env.WHATSAPP_TOPE_DIARIO); return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 200; };
+
+async function aprobadosDeHoy(companyId, ahora = new Date()) {
+  const bogota = new Date(ahora.getTime() - 5 * 3600 * 1000);
+  const inicio = new Date(Date.UTC(bogota.getUTCFullYear(), bogota.getUTCMonth(), bogota.getUTCDate(), 5, 0, 0));
+  const { data, error } = await supabase.from('wa_mensajes').select('id, plantilla')
+    .eq('company_id', companyId).gte('ts', inicio.toISOString()).not('plantilla', 'is', null).limit(5000);
+  if (error) throw new Error('no se pudo contar lo enviado hoy: ' + error.message);
+  return (data || []).length;
+}
+/* Festivos de Colombia de aqui a marzo de 2027. Si esto se sigue usando
+   despues, hay que alargar la lista: una fecha que no este aqui se trata como
+   dia habil. */
+const FESTIVOS = new Set(['2026-12-25', '2027-01-01', '2027-01-11', '2027-03-22', '2027-03-25', '2027-03-26']);
+
+function horarioComercial(ahora = new Date()) {
+  const bogota = new Date(ahora.getTime() - 5 * 3600 * 1000);   /* Bogota es UTC-5 todo el año */
+  const dia = bogota.getUTCDay(), hora = bogota.getUTCHours();
+  if (FESTIVOS.has(bogota.toISOString().slice(0, 10))) return { ok: false, motivo: 'Hoy es festivo. Los mensajes comerciales no salen en festivos.' };
+  if (dia === 0) return { ok: false, motivo: 'Hoy es domingo. Los mensajes comerciales no salen los domingos.' };
+  const [desde, hasta] = dia === 6 ? [8, 15] : [7, 19];
+  if (hora < desde || hora >= hasta) {
+    return { ok: false, motivo: `Fuera de horario. Los mensajes comerciales salen de lunes a viernes de 7 a. m. a 7 p. m. y los sábados de 8 a. m. a 3 p. m.` };
+  }
+  return { ok: true };
+}
+
+/* El celular de una lista, listo para WhatsApp. Un celular colombiano sin
+   indicativo (10 digitos que empiezan por 3) se completa con el 57. Lo que no
+   parezca un numero de verdad se descarta: en caja a veces queda un relleno
+   como 2222222 o 3000000000. */
+function telefonoDeLista(t) {
+  let d = String(t == null ? '' : t).replace(/\D/g, '');
+  if (d.length === 10 && d[0] === '3') d = '57' + d;
+  if (d.length < 10 || d.length > 15) return null;
+  if (/^(\d)\1+$/.test(d) || /^57(\d)\1{9}$/.test(d) || /0{7,}$/.test(d)) return null;
+  return d;
+}
+
+/* El nombre con que se saluda. Hasta dos palabras, con mayuscula inicial.
+   Si no parece un nombre, "de nuevo", que lee bien: "Hola de nuevo, ...". */
+function nombreDeLista(n) {
+  const partes = String(n == null ? '' : n).trim().split(/\s+/).filter(Boolean).slice(0, 2);
+  if (!partes.length || !partes.every(p => /^\p{L}{2,20}$/u.test(p))) return 'de nuevo';
+  return partes.map(p => p[0].toLocaleUpperCase('es') + p.slice(1).toLocaleLowerCase('es')).join(' ');
+}
+
+/* Quien respondio que no quiere mensajes. Queda como nota en la conversacion
+   para no depender de una columna nueva en la base. */
+const NOTA_BAJA = 'No volver a escribirle: respondió que no quiere recibir mensajes.';
+const TEXTO_BAJA = 'Listo, no te volvemos a escribir por aquí. Si algún día quieres ver algo, aquí estamos. ¡Gracias!';
+const esNotaDeBaja = m => Boolean(m && m.tipo === 'nota' && String(m.texto || '').startsWith('No volver a escribirle'));
+
+/* Solo respuestas que son nada mas que el "no". "No, gracias, pero ¿tienen
+   camisas?" no entra aqui: eso es una clienta que quiere algo y sigue su
+   camino normal. */
+const PIDE_BAJA = /^\s*(no|no,?\s+(muchas\s+)?gracias|no\s+m[aá]s(\s+mensajes)?|no\s+quiero(\s+recibir)?(\s+m[aá]s)?(\s+estos)?(\s+mensajes)?|no\s+me\s+escriban(\s+m[aá]s)?|no\s+me\s+interesa|stop|baja|cancelar|salir)\s*[.!]*\s*$/i;
+const pideBaja = texto => PIDE_BAJA.test(String(texto || ''));
+
+/* Por que no se le escribe a esta persona, o null si si se puede. */
+function razonParaSaltar(chat, mensajes, ahora = Date.now()) {
+  if (!chat) return null;
+  const ms = mensajes || [];
+  if (ms.some(esNotaDeBaja)) return 'pidió no recibir mensajes';
+  if (chat.tomado) return 'la está atendiendo una persona del equipo';
+  if (ventanaAbierta(ms, ahora)) return 'está hablando con nosotros en este momento';
+  const limite = ahora - DIAS_ENTRE_APROBADOS * 24 * 3600 * 1000;
+  if (ms.some(m => m.plantilla && m.estado !== 'failed' && new Date(m.ts).getTime() > limite)) {
+    return `ya se le envió un mensaje aprobado en los últimos ${DIAS_ENTRE_APROBADOS} días`;
+  }
+  return null;
+}
+
+/* Errores de Meta que le van a pasar igual a todos los de la tanda. */
+const CODIGOS_QUE_PARAN = {
+  131042: 'La cuenta de WhatsApp no tiene medio de pago. Hay que agregarlo en Meta antes de enviar.',
+  132001: 'Ese mensaje no existe o todavía no está aprobado por Meta.',
+  132015: 'Meta pausó ese mensaje por calidad.',
+  132016: 'Meta desactivó ese mensaje por calidad.',
+  131048: 'Meta frenó los envíos de esta línea por reportes de spam.',
+  131056: 'Se alcanzó el límite de envíos por ahora.',
+  130429: 'Se alcanzó el límite de envíos por ahora.',
+  190:    'La conexión con WhatsApp venció. Hay que renovar el acceso.',
+  10:     'La conexión con WhatsApp no tiene permiso para enviar.',
+};
+
+async function reactivar(companyId, userId, cuerpo, ahora = new Date()) {
+  const b = cuerpo || {};
+  const plantilla = String(b.plantilla || '').trim();
+  const texto     = String(b.texto || '').trim();
+  const idioma    = String(b.idioma || process.env.WHATSAPP_TPL_LANG || 'es_CO').trim();
+  const enviar    = b.enviar === true;
+  if (!/^[a-z0-9_]{1,120}$/.test(plantilla)) return { status: 400, json: { error: 'Falta el nombre del mensaje aprobado.' } };
+  if (!/^[a-z]{2}(_[A-Z]{2})?$/.test(idioma)) return { status: 400, json: { error: 'El idioma del mensaje no es válido.' } };
+  if (!texto || texto.length > 1024 || texto.split('{{1}}').length !== 2 || /\{\{(?!1\}\})/.test(texto)) {
+    return { status: 400, json: { error: 'Falta el texto del mensaje aprobado, con {{1}} donde va el nombre.' } };
+  }
+  if (!Array.isArray(b.contactos) || !b.contactos.length) return { status: 400, json: { error: 'Falta la lista de contactos.' } };
+  if (b.contactos.length > TANDA_MAX) return { status: 400, json: { error: `Máximo ${TANDA_MAX} contactos por tanda.` } };
+  let cupo = Infinity;
+  if (enviar) {
+    const h = horarioComercial(ahora);
+    if (!h.ok) return { status: 409, json: { error: h.motivo } };
+    cupo = TOPE_DIARIO() - await aprobadosDeHoy(companyId, ahora);
+    if (cupo <= 0) return { status: 409, json: { error: `Ya se llegó al tope de ${TOPE_DIARIO()} mensajes aprobados por hoy.` } };
+  }
+
+  const ap = { plantilla, texto, idioma };
+  const r = { ok: true, simulado: !enviar || modoPrueba(), total: b.contactos.length,
+              enviados: 0, saltados: [], fallidos: [], detenido: null };
+  const vistos = new Set();
+  let primero = true;
+  for (let i = 0; i < b.contactos.length; i++) {
+    const c = b.contactos[i] || {};
+    const fila = i + 1;
+    const tel = telefonoDeLista(c.telefono);
+    if (!tel) { r.saltados.push({ fila, motivo: 'el celular no es válido' }); continue; }
+    if (vistos.has(tel)) { r.saltados.push({ fila, motivo: 'está repetido en la lista' }); continue; }
+    vistos.add(tel);
+
+    const { data: chatYa } = await supabase.from('wa_chats').select('*')
+      .eq('company_id', companyId).eq('telefono', tel).maybeSingle();
+    let mensajes = [];
+    if (chatYa) {
+      const { data } = await supabase.from('wa_mensajes').select('*')
+        .eq('chat_id', chatYa.id).order('ts', { ascending: false }).limit(300);
+      mensajes = (data || []).slice().reverse();
+    }
+    const motivo = razonParaSaltar(chatYa, mensajes, ahora.getTime());
+    if (motivo) { r.saltados.push({ fila, motivo }); continue; }
+
+    const nombre = nombreDeLista(c.nombre);
+    if (!enviar) { r.enviados++; continue; }
+    if (r.enviados >= cupo) { r.detenido = `Se llegó al tope de ${TOPE_DIARIO()} mensajes aprobados por hoy. El resto queda para mañana.`; break; }
+
+    if (!primero) await new Promise(ok => setTimeout(ok, PAUSA_ENTRE_ENVIOS_MS()));
+    primero = false;
+    const env = await enviarPlantilla(tel, ap, nombre);
+    if (!env.ok) {
+      r.fallidos.push({ fila, motivo: env.error });
+      if (CODIGOS_QUE_PARAN[env.codigo]) { r.detenido = CODIGOS_QUE_PARAN[env.codigo]; break; }
+      /* Tres seguidos sin que ninguno haya salido: algo anda mal con la tanda
+         entera, y seguir es gastar la lista. */
+      if (r.enviados === 0 && r.fallidos.length >= 3) { r.detenido = 'Los tres primeros envíos fallaron. No se siguió con el resto.'; break; }
+      continue;
+    }
+    const chat = chatYa || await buscarOCrearChat(companyId, tel, nombre === 'de nuevo' ? null : nombre);
+    await agregarMensaje(chat, 'humano', { texto: textoDeApertura(ap, nombre), wamid: env.wamid, plantilla }, userId);
+    await supabase.from('wa_chats').update({ ultimo_ts: new Date().toISOString() }).eq('id', chat.id);
+    r.enviados++;
+  }
+  console.log(`[wa reactivacion] "${plantilla}" ${enviar ? 'ENVIO' : 'simulacro'}: ${r.enviados} de ${r.total}, ` +
+              `${r.saltados.length} saltados, ${r.fallidos.length} fallidos${r.detenido ? ', DETENIDO: ' + r.detenido : ''}`);
+  return { status: 200, json: r };
+}
+
+router.post('/reactivacion', async (req, res) => {
+  try {
+    const r = await reactivar(req.companyId, req.userId, req.body);
+    res.status(r.status).json(r.json);
+  } catch (e) {
+    console.error('[wa reactivacion]', e.message);
+    res.status(500).json({ error: 'No se pudo completar la tanda.' });
+  }
 });
 
 router.post('/chats/:id/enviar', async (req, res) => {
@@ -2547,4 +2762,6 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          seguimientoQueToca, barrerSeguimientos, SEGUIMIENTOS, seguimientoActivo,
                          esperaParaAgrupar, correrAsistente, dijoQueNo, piezasYaEnviadas, conLaLanding, conSaludo, conEnlaceDeLanding, loQueLeeElModelo,
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario,
-                         systemEnBloques, textoDelSystem, anotarUso, resumenDeUso, llamarClaude, USO };
+                         systemEnBloques, textoDelSystem, anotarUso, resumenDeUso, llamarClaude, USO,
+                         reactivar, horarioComercial, telefonoDeLista, nombreDeLista, razonParaSaltar, pideBaja,
+                         NOTA_BAJA, TEXTO_BAJA, TANDA_MAX };
