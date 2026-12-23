@@ -283,6 +283,31 @@ const tanda = (contactos, extra = {}) => ({ plantilla: 'reactivacion_clientes_a'
   r = await T.reactivar(EMPRESA, USUARIO, tanda(['3101111111', '3102222222', '3103333333', '3104444444', '3106666666'].map(t => ({ telefono: t })), { enviar: true }), MIE_9AM);
   ok(r.json.fallidos.length === 3 && /tres primeros/.test(r.json.detenido || ''), 'se detiene en el tercero');
 
+  console.log('\nQuien pide que no la contacten dentro de una frase larga');
+  for (const t of ['Hola por favor no me vuelvan a contactar', 'no me escriban más por favor', 'Dejen de escribirme', 'no quiero recibir más mensajes', 'Eliminen mi número de su lista', 'sáquenme de esa lista', 'No me vuelvan a escribir']) {
+    ok(T.pideNoContacto(t), `"${t}" cuenta`);
+  }
+  for (const t of ['No, gracias, pero ¿tienen camisas?', 'no me han contestado', '¿me pueden contactar mañana?', 'No quiero ese, quiero el azul', 'Sí, muéstrame', 'no me llegó el pedido', 'escríbanme mañana', '']) {
+    ok(!T.pideNoContacto(t), `"${t}" no cuenta`);
+  }
+  const hace40 = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
+  ok(/no recibir/.test(T.razonParaSaltar({ tomado: false }, [{ de: 'cliente', texto: 'por favor no me vuelvan a contactar', ts: hace40 }]) || ''), 'aunque lo haya dicho hace 40 días y nadie dejó la nota, no se le escribe');
+  ok(T.razonParaSaltar({ tomado: false }, [{ de: 'humano', texto: 'no me vuelvan a contactar', ts: hace40 }]) === null, 'solo cuenta si lo dijo la clienta');
+
+  console.log('\nLa lista de la bandeja no muestra las tandas sin respuesta');
+  const t0 = new Date('2026-12-23T15:05:00Z').toISOString();
+  const t1 = new Date('2026-12-23T15:05:02Z').toISOString();
+  const tanda1 = { de: 'humano', plantilla: 'regalos_navidad_24_6pm', ts: t1, estado: 'delivered' };
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: t0 }, [tanda1]) === true, 'nació del envío y nadie contestó: no va en la lista');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: t0 }, [{ ...tanda1, estado: 'failed' }]) === true, 'tampoco la que Meta no entregó');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: t0 }, [{ ...tanda1, ts: new Date('2026-12-24T14:00:00Z').toISOString() }, tanda1]) === true, 'ni la que se reintentó al otro día');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: t0 }, [{ de: 'cliente', texto: 'Sí, muéstrame', ts: new Date('2026-12-23T15:09:00Z').toISOString() }, tanda1]) === false, 'si contestó, sí va');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: true, creado_en: t0 }, [tanda1]) === false, 'si está sin leer, sí va');
+  ok(T.esTandaSinRespuesta({ tomado: true, no_leido: false, creado_en: t0 }, [tanda1]) === false, 'si alguien del equipo la tomó, sí va');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: new Date('2026-12-10T15:00:00Z').toISOString() }, [tanda1]) === false, 'una conversación que ya existía antes del envío nunca se esconde');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: t0 }, [{ de: 'humano', plantilla: 'saludo_casa_precis', ts: t1 }], { plantilla: 'saludo_casa_precis' }) === false, 'el saludo que manda una persona del equipo sí va');
+  ok(T.esTandaSinRespuesta({ tomado: false, no_leido: false }, [tanda1]) === false && T.esTandaSinRespuesta({ tomado: false, no_leido: false, creado_en: t0 }, []) === false, 'si falta un dato, no se esconde nada');
+
   console.log(fallos ? `\n${fallos} prueba(s) fallaron\n` : '\nTodo bien\n');
   process.exit(fallos ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

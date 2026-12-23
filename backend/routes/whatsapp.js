@@ -2022,21 +2022,58 @@ router.get('/estado', async (req, res) => {
    y cuanto de eso salio de cache. Solo numeros: ningun texto de conversacion. */
 router.get('/uso', (req, res) => res.json(resumenDeUso(req.companyId)));
 
+/* Conversaciones que nacieron de un envio por tandas y la persona no ha
+   contestado. No van en la lista: un envio de 200 sacaba de la vista las
+   conversaciones de verdad, porque la lista trae las 200 mas recientes.
+   Vuelven a aparecer solas cuando la persona responde o cuando alguien del
+   equipo la toma. Una conversacion que ya existia antes del envio nunca se
+   esconde: por eso se compara con la fecha en que se creo. */
+const MARGEN_NACE_DE_TANDA_MS = 10 * 60 * 1000;
+function esTandaSinRespuesta(chat, mensajes, saludo = aperturaDe()) {
+  const ms = mensajes || [];
+  if (!chat || chat.tomado || chat.no_leido || !ms.length) return false;
+  const deTanda = m => m.de === 'humano' && Boolean(m.plantilla) && (!saludo || m.plantilla !== saludo.plantilla);
+  if (!ms.every(deTanda)) return false;
+  const primero = Math.min(...ms.map(m => new Date(m.ts).getTime()));
+  const creado = new Date(chat.creado_en).getTime();
+  return Number.isFinite(primero) && Number.isFinite(creado) && Math.abs(primero - creado) < MARGEN_NACE_DE_TANDA_MS;
+}
+const LISTA_MAX = 200;
+const LISTA_PAGINAS = 6;
+
 router.get('/chats', async (req, res) => {
-  const { data: chats, error } = await supabase
-    .from('wa_chats').select('*')
-    .eq('company_id', req.companyId)
-    .order('ultimo_ts', { ascending: false }).limit(200);
-  if (error) return res.status(500).json({ error: error.message });
-  if (!chats.length) return res.json({ chats: [] });
-
-  const { data: ultimos } = await supabase
-    .from('wa_mensajes').select('*')
-    .in('chat_id', chats.map(c => c.id))
-    .order('ts', { ascending: false }).limit(600);
-
+  const todas = req.query.todas === '1';
+  const chats = [];
   const porChat = new Map();
-  (ultimos || []).forEach(m => { if (!porChat.has(m.chat_id)) porChat.set(m.chat_id, m); });
+  const todosDe = new Map();
+  for (let pag = 0; pag < LISTA_PAGINAS && chats.length < LISTA_MAX; pag++) {
+    const { data: tramo, error } = await supabase
+      .from('wa_chats').select('*')
+      .eq('company_id', req.companyId)
+      .order('ultimo_ts', { ascending: false })
+      .range(pag * LISTA_MAX, pag * LISTA_MAX + LISTA_MAX - 1);
+    if (error) {
+      if (pag === 0) return res.status(500).json({ error: error.message });
+      break;
+    }
+    if (!tramo || !tramo.length) break;
+    const { data: ultimos } = await supabase
+      .from('wa_mensajes').select('*')
+      .in('chat_id', tramo.map(c => c.id))
+      .order('ts', { ascending: false }).limit(600);
+    (ultimos || []).forEach(m => {
+      if (!porChat.has(m.chat_id)) porChat.set(m.chat_id, m);
+      if (!todosDe.has(m.chat_id)) todosDe.set(m.chat_id, []);
+      todosDe.get(m.chat_id).push(m);
+    });
+    for (const c of tramo) {
+      if (chats.length >= LISTA_MAX) break;
+      if (!todas && esTandaSinRespuesta(c, todosDe.get(c.id))) continue;
+      chats.push(c);
+    }
+    if (tramo.length < LISTA_MAX) break;
+  }
+  if (!chats.length) return res.json({ chats: [] });
   const anuncios = chats.some(c => c.origen_anuncio) ? await anunciosDe(req.companyId) : new Map();
 
   res.json({
@@ -2382,11 +2419,19 @@ const esNotaDeBaja = m => Boolean(m && m.tipo === 'nota' && String(m.texto || ''
 const PIDE_BAJA = /^\s*(no|no,?\s+(muchas\s+)?gracias|no\s+m[aá]s(\s+mensajes)?|no\s+quiero(\s+recibir)?(\s+m[aá]s)?(\s+estos)?(\s+mensajes)?|no\s+me\s+escriban(\s+m[aá]s)?|no\s+me\s+interesa|stop|baja|cancelar|salir)\s*[.!]*\s*$/i;
 const pideBaja = texto => PIDE_BAJA.test(String(texto || ''));
 
+/* Quien lo dice dentro de una frase mas larga ("por favor no me vuelvan a
+   contactar, tienen un servicio terrible") no entra por pideBaja, porque eso
+   lo debe leer una persona. Pero tampoco se le vuelve a escribir por tandas,
+   aunque nadie haya dejado la nota. */
+const PIDE_NO_CONTACTO = /\bno\s+(me\s+)?(vuelvan|vuelva|vuelvas|volver)\s+a\s+(contactar|escribir|llamar|molestar)(me|nos)?\b|\bno\s+me\s+(contacten|escriban|llamen|molesten|manden|env[ií]en)\b|\bdejen\s+de\s+(escribir|contactar|mandar|enviar|molestar)(me|nos)?\b|\bno\s+quiero\s+(recibir\s+)?(m[aá]s\s+)?(sus\s+|estos\s+)?mensajes\b|\b(s[aá]quenme|elim[ií]nenme|b[oó]rrenme)\b|\b(eliminen|borren|quiten|saquen)\s+mi\s+n[uú]mero\b/i;
+const pideNoContacto = texto => PIDE_NO_CONTACTO.test(String(texto || ''));
+
 /* Por que no se le escribe a esta persona, o null si si se puede. */
 function razonParaSaltar(chat, mensajes, ahora = Date.now()) {
   if (!chat) return null;
   const ms = mensajes || [];
   if (ms.some(esNotaDeBaja)) return 'pidió no recibir mensajes';
+  if (ms.some(m => m.de === 'cliente' && m.tipo !== 'nota' && pideNoContacto(m.texto))) return 'pidió no recibir mensajes';
   if (chat.tomado) return 'la está atendiendo una persona del equipo';
   if (ventanaAbierta(ms, ahora)) return 'está hablando con nosotros en este momento';
   const limite = ahora - DIAS_ENTRE_APROBADOS * 24 * 3600 * 1000;
@@ -2767,4 +2812,5 @@ module.exports._test = { botDebeResponder, conAvisoLegal, armarSystem, normTel, 
                          hayHumano, proximaApertura, ventanasDe, textoDeHorario,
                          systemEnBloques, textoDelSystem, anotarUso, resumenDeUso, llamarClaude, USO,
                          reactivar, horarioComercial, telefonoDeLista, nombreDeLista, razonParaSaltar, pideBaja,
+                         pideNoContacto, esTandaSinRespuesta,
                          NOTA_BAJA, TEXTO_BAJA, TANDA_MAX };
