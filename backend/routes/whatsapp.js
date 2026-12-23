@@ -1855,8 +1855,11 @@ async function anotarEstados(companyId, estados) {
     if (cambio.estado === 'failed') {
       console.error(`[wa estado] mensaje no entregado (código ${cambio.falla_codigo || 'sin código'})`);
       /* Si lo que no llego lo escribio una persona, que se entere: ella cree
-         que el cliente ya lo tiene. */
-      if (m.de === 'humano') {
+         que el cliente ya lo tiene. Los envios por tandas no avisan: son
+         cientos y que Meta no entregue una parte es lo normal. */
+      const saludo = aperturaDe();
+      const porTandas = Boolean(m.plantilla) && (!saludo || m.plantilla !== saludo.plantilla);
+      if (m.de === 'humano' && !porTandas) {
         await push.avisar(companyId, {
           titulo: 'Un mensaje tuyo no le llegó al cliente',
           cuerpo: cambio.falla_motivo.slice(0, 140),

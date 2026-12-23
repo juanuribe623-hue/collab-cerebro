@@ -258,6 +258,17 @@ const mensajes = de => BASE.wa_mensajes.filter(m => !de || m.de === de);
   ok(gabi.estado === 'failed' && /24 horas/.test(gabi.falla_motivo), 'un mensaje de Gabi que no llega queda marcado con el motivo');
   ok(AVISOS.length === 1 && /no le llegó/.test(AVISOS[0].titulo) && AVISOS[0].url.includes(BASE.wa_chats[0].id), 'y a ella le llega el aviso, directo a esa conversacion');
 
+  BASE.wa_mensajes.push({ id: uuid(), chat_id: BASE.wa_chats[0].id, company_id: EMPRESA, de: 'humano', tipo: 'text', texto: 'Hola Ana, te escribimos de Casa Precis.', wamid: 'wamid.TANDA', plantilla: 'regalos_navidad_24_6pm', estado: 'sent', ts: ahoraIso() });
+  await callar(T.anotarEstados)(EMPRESA, [{ id: 'wamid.TANDA', status: 'failed', errors: [{ code: 131049 }] }]);
+  const tanda = BASE.wa_mensajes.find(m => m.wamid === 'wamid.TANDA');
+  ok(tanda.estado === 'failed' && /promocionales/.test(tanda.falla_motivo), 'un mensaje por tandas que Meta no entrega queda marcado con el motivo');
+  ok(AVISOS.length === 1, 'pero no le manda un aviso al equipo por cada uno');
+  process.env.WHATSAPP_TPL_SALUDO = 'saludo_casa_precis';
+  BASE.wa_mensajes.push({ id: uuid(), chat_id: BASE.wa_chats[0].id, company_id: EMPRESA, de: 'humano', tipo: 'text', texto: 'Hola Ana, te escribe Gabi.', wamid: 'wamid.SALUDO', plantilla: 'saludo_casa_precis', estado: 'sent', ts: ahoraIso() });
+  await callar(T.anotarEstados)(EMPRESA, [{ id: 'wamid.SALUDO', status: 'failed', errors: [{ code: 131026 }] }]);
+  delete process.env.WHATSAPP_TPL_SALUDO;
+  ok(AVISOS.length === 2, 'el saludo que una persona manda a un cliente si avisa cuando no llega');
+
   console.log('\nMeta repite un mensaje');
   limpiar();
   const repetido = entrante('¿Tienen vestidos?');
